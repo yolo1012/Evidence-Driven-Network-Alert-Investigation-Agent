@@ -1,2 +1,5 @@
-# 仅 Windows 实时抓包需要；离线 PCAP 回放和单元测试只用 Python 标准库。
+# Windows 实时抓包依赖；离线 PCAP 回放不需要调用它。
 scapy>=2.6.1
+
+# 读取项目根目录的 .env 配置。
+python-dotenv>=1.0.1

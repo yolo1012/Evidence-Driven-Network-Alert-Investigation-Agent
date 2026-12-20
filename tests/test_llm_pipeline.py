@@ -12,7 +12,7 @@ from pathlib import Path
 from traffic_monitor.agent.analyzer import LlmAnalyzer
 from traffic_monitor.agent.client import LlmClient
 from traffic_monitor.agent.schema import parse_json_object, validate_verdict
-from traffic_monitor.config import LlmConfig, load_config
+from traffic_monitor.config import LlmConfig, load_config, load_env_file
 from traffic_monitor.models import Event
 from traffic_monitor.storage.sqlite_store import EventStore
 
@@ -185,6 +185,65 @@ class SchemaAndConfigTests(unittest.TestCase):
             self.assertEqual(config.llm.base_url, "https://new.example/v1")
             self.assertEqual(config.llm.model, "new-model")
             self.assertTrue(Path(config.storage.database).is_absolute())
+
+    def test_env_file_is_loaded_and_existing_environment_wins(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            env_path = Path(temporary) / ".env"
+            env_path.write_text(
+                'LLM_API_KEY="from-file"\nENV_ONLY_VALUE=created\n',
+                encoding="utf-8",
+            )
+            keys = ("LLM_API_KEY", "ENV_ONLY_VALUE")
+            previous = {key: os.environ.get(key) for key in keys}
+            os.environ["LLM_API_KEY"] = "from-process"
+            os.environ.pop("ENV_ONLY_VALUE", None)
+            try:
+                self.assertTrue(load_env_file(env_path))
+                self.assertEqual(os.environ["LLM_API_KEY"], "from-process")
+                self.assertEqual(os.environ["ENV_ONLY_VALUE"], "created")
+            finally:
+                for key, value in previous.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+    def test_config_loads_project_env(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config_dir = root / "config"
+            config_dir.mkdir()
+            config_path = config_dir / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "llm": {
+                            "base_url": "https://config.example/v1",
+                            "model": "config-model",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / ".env").write_text(
+                "LLM_API_BASE=https://dotenv.example/v1\n"
+                "LLM_MODEL=dotenv-model\n",
+                encoding="utf-8",
+            )
+            keys = ("LLM_API_BASE", "LLM_MODEL", "TRAFFIC_MONITOR_ENV_FILE")
+            previous = {key: os.environ.get(key) for key in keys}
+            for key in keys:
+                os.environ.pop(key, None)
+            try:
+                config = load_config(config_path)
+                self.assertEqual(config.llm.base_url, "https://dotenv.example/v1")
+                self.assertEqual(config.llm.model, "dotenv-model")
+            finally:
+                for key, value in previous.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
 
 
 if __name__ == "__main__":

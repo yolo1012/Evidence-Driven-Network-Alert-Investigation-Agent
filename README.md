@@ -47,17 +47,21 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 
 python -m traffic_monitor demo --output data/demo.pcap
-$env:LLM_API_KEY = "你的 API Key"
+
+# 已有本地 .env 时直接填写 LLM_API_KEY；新拉取的项目先复制模板：
+Copy-Item .env.example .env
+notepad .env
+
 python -m traffic_monitor run --pcap data/demo.pcap
 ```
 
-默认配置使用 OpenAI-compatible 接口。也可以切换到其他兼容服务，无需修改代码：
+`.env` 已被 `.gitignore` 忽略，API Key 不需要写入 JSON 配置。默认配置使用
+OpenAI-compatible 接口。切换到其他兼容服务时只需修改 `.env`：
 
-```powershell
-$env:LLM_API_KEY = "你的 API Key"
-$env:LLM_API_BASE = "https://your-provider.example/v1"
-$env:LLM_MODEL = "your-model-name"
-python -m traffic_monitor run --pcap data/demo.pcap
+```dotenv
+LLM_API_KEY=你的 API Key
+LLM_API_BASE=https://your-provider.example/v1
+LLM_MODEL=your-model-name
 ```
 
 不调用模型、只验证检测链路：
@@ -108,8 +112,9 @@ python -m unittest discover -s tests -v
 - `config/runbooks.md`：提供给模型的研判规则。
 - `config/sensitive_dict.example.txt`：敏感信息规则示例，可按业务替换。
 
-`LLM_API_KEY` 只会被读取，不会写入配置或数据库。`LLM_API_BASE` 和 `LLM_MODEL`
-是可选的临时覆盖项。
+程序使用 `python-dotenv` 加载项目根目录的 `.env`。终端中已经存在的同名环境变量
+优先级更高，不会被 `.env` 覆盖；如需指定其他文件，可设置
+`TRAFFIC_MONITOR_ENV_FILE`。`LLM_API_KEY` 只会被读取，不会写入 JSON 配置或数据库。
 
 ## 事件与输出
 

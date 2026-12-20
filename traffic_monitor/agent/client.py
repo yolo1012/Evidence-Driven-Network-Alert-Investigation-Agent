@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from ..config import LlmConfig
+from ..config import LlmConfig, load_project_env
 
 
 class LlmError(RuntimeError):
@@ -19,6 +19,7 @@ class LlmError(RuntimeError):
 class LlmClient:
     def __init__(self, config: LlmConfig):
         self.config = config
+        load_project_env()
         self.base_url = config.base_url.rstrip("/")
         self._unavailable_until = 0.0
         self._last_transport_error = ""
