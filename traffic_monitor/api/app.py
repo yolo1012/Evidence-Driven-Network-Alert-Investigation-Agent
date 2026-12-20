@@ -1,0 +1,154 @@
+"""FastAPI query and ingestion API for the investigation backend."""
+
+from __future__ import annotations
+
+import re
+import uuid
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from sqlalchemy import select
+
+from ..config import load_config
+from ..container import Application
+from ..demo import generate_demo_pcap
+from ..domain.schemas import FeedbackCreate
+from ..storage.orm import InvestigationRecord, TraceRecord
+from ..storage.serializers import (
+    investigation_dict,
+    job_dict,
+    trace_dict,
+)
+from ..storage.orm import JobRecord
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _application(request: Request) -> Application:
+    return request.app.state.application
+
+
+AppDep = Annotated[Application, Depends(_application)]
+
+
+def create_app(config_path: str | Path | None = None) -> FastAPI:
+    path = Path(config_path) if config_path else PROJECT_ROOT / "config" / "config.json"
+    config = load_config(path)
+    application = Application(config)
+    app = FastAPI(
+        title="Traffic Investigation Agent API",
+        version="0.3.0",
+        description="Event -> Incident -> Tool Calling investigation -> Verifier -> Policy",
+    )
+    app.state.application = application
+
+    @app.get("/api/v1/health")
+    def health(app_ctx: AppDep) -> dict:
+        return {
+            "status": "ok",
+            "llm_enabled": app_ctx.config.llm.enabled,
+            "model": app_ctx.config.llm.model,
+            "verifier_enabled": app_ctx.config.llm.verifier_enabled,
+            "stats": app_ctx.stats(),
+        }
+
+    @app.get("/api/v1/stats")
+    def stats(app_ctx: AppDep) -> dict:
+        return app_ctx.stats()
+
+    @app.post("/api/v1/ingest/pcap")
+    async def ingest_pcap(
+        app_ctx: AppDep,
+        file: Annotated[UploadFile, File(...)],
+        enqueue: bool = True,
+    ) -> dict:
+        filename = file.filename or "upload.pcap"
+        suffix = Path(filename).suffix.lower()
+        if suffix not in {".pcap", ".pcapng"}:
+            raise HTTPException(status_code=400, detail="only .pcap and .pcapng are accepted")
+        limit = app_ctx.config.api.max_upload_mb * 1024 * 1024
+        data = await file.read(limit + 1)
+        if len(data) > limit:
+            raise HTTPException(status_code=413, detail="uploaded capture is too large")
+        safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", Path(filename).name)
+        upload_dir = Path(app_ctx.config.storage.database).parent / "uploads"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        target = upload_dir / f"{uuid.uuid4().hex}_{safe_name}"
+        target.write_bytes(data)
+        try:
+            return app_ctx.ingestion.ingest_pcap(target, enqueue=enqueue)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"capture ingestion failed: {exc}") from exc
+
+    @app.post("/api/v1/demo/ingest")
+    def ingest_demo(app_ctx: AppDep, enqueue: bool = True) -> dict:
+        target = Path(app_ctx.config.storage.database).parent / "demo.pcap"
+        generate_demo_pcap(target)
+        return app_ctx.ingestion.ingest_pcap(target, enqueue=enqueue)
+
+    @app.get("/api/v1/jobs/{job_id}")
+    def get_job(job_id: str, app_ctx: AppDep) -> dict:
+        job = app_ctx.jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="job not found")
+        return job
+
+    @app.get("/api/v1/incidents")
+    def list_incidents(app_ctx: AppDep, limit: int = 50) -> dict:
+        return {"incidents": app_ctx.incidents.list(limit=max(1, min(200, limit)))}
+
+    @app.get("/api/v1/incidents/{incident_id}")
+    def get_incident(incident_id: str, app_ctx: AppDep) -> dict:
+        incident = app_ctx.incidents.get(incident_id, include_events=True)
+        if incident is None:
+            raise HTTPException(status_code=404, detail="incident not found")
+        return incident
+
+    @app.post("/api/v1/incidents/{incident_id}/investigate")
+    def investigate(incident_id: str, app_ctx: AppDep) -> dict:
+        try:
+            return app_ctx.enqueue_investigation(incident_id, manual=True)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="incident not found") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/v1/investigations/{investigation_id}")
+    def get_investigation(investigation_id: str, app_ctx: AppDep) -> dict:
+        with app_ctx.database.session() as session:
+            row = session.get(InvestigationRecord, investigation_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="investigation not found")
+            return investigation_dict(row)
+
+    @app.get("/api/v1/investigations/{investigation_id}/trace")
+    def get_trace(investigation_id: str, app_ctx: AppDep) -> dict:
+        with app_ctx.database.session() as session:
+            if session.get(InvestigationRecord, investigation_id) is None:
+                raise HTTPException(status_code=404, detail="investigation not found")
+            rows = session.scalars(
+                select(TraceRecord)
+                .where(TraceRecord.investigation_id == investigation_id)
+                .order_by(TraceRecord.started_at)
+            ).all()
+            return {"investigation_id": investigation_id, "trace": [trace_dict(row) for row in rows]}
+
+    @app.post("/api/v1/investigations/{investigation_id}/feedback")
+    def feedback(
+        investigation_id: str,
+        payload: FeedbackCreate,
+        app_ctx: AppDep,
+    ) -> dict:
+        result = app_ctx.add_feedback(
+            investigation_id,
+            label=payload.label,
+            analyst=payload.analyst,
+            note=payload.note,
+        )
+        if result is None:
+            raise HTTPException(status_code=404, detail="investigation not found")
+        return result
+
+    return app

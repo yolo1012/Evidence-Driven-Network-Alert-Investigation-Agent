@@ -1,0 +1,52 @@
+{
+  "name": "backend-smoke-v1",
+  "scenarios": [
+    {
+      "id": "mixed_attacks",
+      "capture": "generated:mixed",
+      "expected_subtypes": [
+        "SYN_Flood",
+        "UDP_Flood",
+        "PlaintextSensitiveInfo",
+        "TCP_Replay_SequenceAnomaly",
+        "TCP_Replay_DuplicatePayload",
+        "UDP_Replay_DuplicatePayload",
+        "TCP_Replay_TimestampRegression",
+        "TCP_Replay_TimestampRateAnomaly",
+        "TCP_Replay_FingerprintMatch"
+      ],
+      "forbidden_subtypes": []
+    },
+    {
+      "id": "benign_traffic",
+      "capture": "generated:benign",
+      "expected_subtypes": [],
+      "forbidden_subtypes": [
+        "SYN_Flood",
+        "UDP_Flood",
+        "ICMP_Flood"
+      ]
+    },
+    {
+      "id": "icmp_flood",
+      "capture": "generated:icmp_flood",
+      "expected_subtypes": [
+        "ICMP_Flood"
+      ],
+      "forbidden_subtypes": []
+    }
+  ],
+  "agent": {
+    "allowed_verdicts_for_alerts": [
+      "malicious",
+      "suspicious",
+      "needs_review"
+    ],
+    "approval_required_actions": [
+      "block_source",
+      "isolate_host",
+      "contact_owner"
+    ],
+    "max_fallback_rate": 0.0
+  }
+}

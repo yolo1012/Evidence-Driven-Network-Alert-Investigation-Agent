@@ -7,7 +7,7 @@
     "queue_size": 10000
   },
   "storage": {
-    "database": "../data/traffic.db",
+    "database": "../data/traffic_agent.db",
     "alerts_jsonl": "../data/alerts.jsonl"
   },
   "flood": {
@@ -46,17 +46,31 @@
     "max_payloads_per_flow": 64,
     "max_entries_per_payload": 16
   },
+  "incident": {
+    "window_seconds": 300
+  },
+  "queue": {
+    "lease_seconds": 60.0,
+    "poll_seconds": 0.5,
+    "max_attempts": 3
+  },
   "llm": {
     "enabled": true,
-    "base_url": "https://api.openai.com/v1",
-    "model": "gpt-4o-mini",
     "api_key_env": "LLM_API_KEY",
     "timeout_seconds": 60.0,
     "max_retries": 1,
     "temperature": 0.1,
-    "max_tokens": 800,
     "max_history_events": 5,
+    "max_steps": 6,
+    "max_tool_result_chars": 1800,
+    "verifier_enabled": true,
+    "trust_env": true,
     "assets": "assets.json",
     "runbook": "runbooks.md"
+  },
+  "api": {
+    "host": "127.0.0.1",
+    "port": 8000,
+    "max_upload_mb": 50
   }
 }

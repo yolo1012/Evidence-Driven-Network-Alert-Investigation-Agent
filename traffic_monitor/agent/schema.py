@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 
@@ -27,25 +28,29 @@ REQUIRED_FIELDS = (
     "recommended_action",
     "requires_human_approval",
 )
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 
 
-def parse_json_object(text: str) -> dict[str, Any]:
-    text = text.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip().startswith("```"):
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end < start:
-        raise ValueError("模型输出中没有 JSON 对象")
-    value = json.loads(text[start : end + 1])
-    if not isinstance(value, dict):
-        raise ValueError("模型输出的 JSON 顶层必须是对象")
-    return value
+def parse_json_object(
+    text: str,
+    *,
+    preferred_fields: tuple[str, ...] | set[str] = REQUIRED_FIELDS,
+) -> dict[str, Any]:
+    """Find the best JSON object even when a model adds prose or think tags."""
+    cleaned = _THINK_BLOCK.sub("", text.strip()).strip()
+    decoder = json.JSONDecoder()
+    candidates: list[tuple[int, int, dict[str, Any]]] = []
+    for match in re.finditer(r"\{", cleaned):
+        try:
+            value, end = decoder.raw_decode(cleaned, match.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            score = sum(field in value for field in preferred_fields)
+            candidates.append((score, end, value))
+    if not candidates:
+        raise ValueError("模型输出中没有可解析的 JSON 对象")
+    return max(candidates, key=lambda item: (item[0], item[1]))[2]
 
 
 def validate_verdict(data: dict[str, Any]) -> list[str]:
@@ -114,5 +119,33 @@ def fallback_verdict(event: dict[str, Any], reason: str) -> dict[str, Any]:
             "当前结论仅基于规则检测结果，需要人工复核",
         ],
         "recommended_action": "manual_review",
+        "requires_human_approval": True,
+    }
+
+
+def fallback_incident_verdict(
+    incident: dict[str, Any], reason: str
+) -> dict[str, Any]:
+    threat = {
+        "Flood": "flood",
+        "Replay": "replay",
+        "SensitiveInfo": "sensitive_info",
+    }.get(incident.get("primary_category", ""), "unknown")
+    severity = int(incident.get("severity", 4))
+    return {
+        "verdict": "needs_review",
+        "threat_type": threat,
+        "risk_level": "high" if severity <= 3 else "medium",
+        "evidence_refs": [f"incident:{incident['incident_id']}"],
+        "findings": [
+            f"规则检测生成 {incident.get('event_count', 0)} 条关联事件",
+            f"主要类别为 {incident.get('primary_category', 'unknown')}，"
+            f"涉及目的地址 {', '.join(incident.get('dst_ips', []))}",
+        ],
+        "uncertainties": [
+            reason or "模型调查不可用",
+            "当前结论仅基于规则检测事实，需要人工复核",
+        ],
+        "recommended_action": "collect_more_evidence",
         "requires_human_approval": True,
     }

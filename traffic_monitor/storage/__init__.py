@@ -1,5 +1,5 @@
-"""Persistence helpers."""
+"""SQLAlchemy persistence layer."""
 
-from .sqlite_store import EventStore
+from .database import Database
 
-__all__ = ["EventStore"]
+__all__ = ["Database"]

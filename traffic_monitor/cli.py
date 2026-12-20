@@ -1,19 +1,32 @@
-"""Command-line entry point."""
+"""Command-line interface for ingestion, workers, API and evaluation."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
+import uvicorn
+from alembic import command as alembic_command
+from alembic.config import Config as AlembicConfig
+from sqlalchemy import select
+
+from .api.app import create_app
 from .capture import open_source
 from .capture.live import list_interfaces
-from .config import load_config
+from .config import PROJECT_ROOT, load_config
+from .container import Application
 from .demo import generate_demo_pcap
-from .runtime import Runtime
-from .storage.sqlite_store import EventStore
+from .evaluation import run_smoke_evaluation
+from .storage.orm import EventRecord, InvestigationRecord
+from .storage.serializers import (
+    event_dict,
+    investigation_dict,
+    job_dict,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,36 +64,63 @@ def _print(data) -> None:
 
 def cmd_run(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    if args.pcap:
-        config.capture.pcap = str(Path(args.pcap).resolve())
-    if args.interface:
-        config.capture.interface = args.interface
     if args.no_llm:
         config.llm.enabled = False
-
-    runtime = Runtime(config)
+    application = Application(config)
     try:
-        source = open_source(config.capture)
-        mode = (
-            f"pcap={config.capture.pcap}"
-            if config.capture.pcap
-            else f"iface={config.capture.interface or 'default'}"
-        )
-        print(f"开始采集（{mode}），LLM={'on' if config.llm.enabled else 'off'}")
-        try:
-            runtime.run(
-                source,
-                max_packets=args.max_packets,
-                duration=args.duration,
+        if args.pcap:
+            result = application.ingestion.ingest_pcap(
+                args.pcap, enqueue=config.llm.enabled
             )
-        except KeyboardInterrupt:
-            print("收到中断，正在停止……")
-        completed = runtime.wait_for_agent(timeout=args.agent_timeout)
-        summary = runtime.summary()
-        summary["agent_completed"] = completed
-        _print(summary)
+        elif args.interface or not config.capture.pcap:
+            from .detection.engine import DetectionEngine
+
+            if args.interface:
+                config.capture.interface = args.interface
+            engine = DetectionEngine(config)
+            events = []
+            packets = 0
+            source = open_source(config.capture)
+            try:
+                for packet in source:
+                    packets += 1
+                    events.extend(engine.process(packet))
+                    if args.max_packets and packets >= args.max_packets:
+                        break
+            except KeyboardInterrupt:
+                pass
+            finally:
+                source.close()
+            result = {
+                "packets": packets,
+                **application.ingestion.ingest_events(
+                    events, enqueue=config.llm.enabled
+                ),
+            }
+        else:
+            raise ValueError("未指定 PCAP 文件或网卡")
+
+        worker_results = []
+        if config.llm.enabled and not args.no_worker and result.get("jobs", 0):
+            worker_results = []
+            worker = application.build_worker()
+            total_jobs = result["jobs"]
+            for index in range(total_jobs):
+                print(f"[worker] {index + 1}/{total_jobs}")
+                outcome = worker.run_once()
+                if outcome is not None:
+                    worker_results.append(outcome)
+                if outcome is not None and outcome["status"] != "succeeded":
+                    break
+        _print(
+            {
+                "ingestion": result,
+                "worker": worker_results,
+                "stats": application.stats(),
+            }
+        )
     finally:
-        runtime.close()
+        application.close()
     return 0
 
 
@@ -89,18 +129,50 @@ def cmd_demo(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    host = args.host or config.api.host
+    port = args.port or config.api.port
+    uvicorn.run(create_app(args.config), host=host, port=port)
+    return 0
+
+
+def cmd_worker(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    application = Application(config)
+    try:
+        worker = application.build_worker()
+        if args.once:
+            outcome = worker.run_once()
+            _print({"processed": 1 if outcome else 0, "outcome": outcome})
+            return 0
+        processed = worker.run_forever(max_jobs=args.max_jobs)
+        _print({"processed": processed})
+        return 0
+    finally:
+        application.close()
+
+
 def cmd_analyze(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    runtime = Runtime(config)
+    application = Application(config)
     try:
-        if args.event_id:
-            result = runtime.analyze_event(args.event_id)
-            _print({"processed": 1 if result else 0, "assessments": [result]})
+        if args.incident_id:
+            result = application.investigate_incident(args.incident_id)
+            _print({"investigation": result})
         else:
-            results = runtime.analyze_pending(limit=args.limit)
-            _print({"processed": len(results), "assessments": results})
+            worker = application.build_worker()
+            outcomes = []
+            for _ in range(max(1, args.limit)):
+                outcome = worker.run_once()
+                if outcome is None:
+                    break
+                outcomes.append(outcome)
+                if outcome["status"] != "succeeded":
+                    break
+            _print({"processed": len(outcomes)})
     finally:
-        runtime.close()
+        application.close()
     return 0
 
 
@@ -111,78 +183,165 @@ def cmd_interfaces(args: argparse.Namespace) -> int:
 
 def cmd_events(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    store = EventStore(config.storage.database)
+    application = Application(config)
     try:
-        _print({"events": store.list_events(limit=args.limit, category=args.category)})
+        with application.database.session() as session:
+            query = select(EventRecord)
+            if args.category:
+                query = query.where(EventRecord.category == args.category)
+            rows = session.scalars(
+                query.order_by(EventRecord.start_time.desc()).limit(args.limit)
+            ).all()
+            _print({"events": [event_dict(row) for row in rows]})
     finally:
-        store.close()
+        application.close()
     return 0
 
 
-def cmd_assessments(args: argparse.Namespace) -> int:
+def cmd_incidents(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    store = EventStore(config.storage.database)
+    application = Application(config)
     try:
-        _print({"assessments": store.list_assessments(limit=args.limit)})
+        _print({"incidents": application.incidents.list(limit=args.limit)})
     finally:
-        store.close()
+        application.close()
+    return 0
+
+
+def cmd_investigations(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    application = Application(config)
+    try:
+        with application.database.session() as session:
+            rows = session.scalars(
+                select(InvestigationRecord)
+                .order_by(InvestigationRecord.created_at.desc())
+                .limit(args.limit)
+            ).all()
+            _print(
+                {"investigations": [investigation_dict(row) for row in rows]}
+            )
+    finally:
+        application.close()
+    return 0
+
+
+def cmd_jobs(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    application = Application(config)
+    try:
+        with application.database.session() as session:
+            from .storage.orm import JobRecord
+
+            rows = session.scalars(
+                select(JobRecord).order_by(JobRecord.created_at.desc()).limit(args.limit)
+            ).all()
+            _print({"jobs": [job_dict(row) for row in rows]})
+    finally:
+        application.close()
     return 0
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    store = EventStore(config.storage.database)
+    application = Application(config)
     try:
-        _print(store.stats())
+        _print(application.stats())
     finally:
-        store.close()
+        application.close()
+    return 0
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    os.environ["TRAFFIC_MONITOR_CONFIG"] = str(Path(args.config).resolve())
+    alembic_config = AlembicConfig(str(PROJECT_ROOT / "alembic.ini"))
+    alembic_command.upgrade(alembic_config, "head")
+    _print({"migrated": True, "revision": "head"})
+    return 0
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    report = run_smoke_evaluation(
+        config,
+        suite_path=args.suite,
+        live=args.live,
+        output_dir=args.output_dir,
+    )
+    _print(report)
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="traffic-monitor",
-        description="Windows 可用的流量检测与大模型 API 研判蓝本",
+        description="流量告警调查 Agent 后端",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     common = _common()
 
-    run = sub.add_parser("run", parents=[common], help="PCAP 回放或实时抓包")
-    run.add_argument("--pcap", help="离线 PCAP/PCAPNG 文件；指定后不抓取网卡")
+    run = sub.add_parser("run", parents=[common], help="PCAP/实时抓包并创建调查任务")
+    run.add_argument("--pcap", help="离线 PCAP/PCAPNG 文件")
     run.add_argument("--interface", help="覆盖配置中的网卡名称")
-    run.add_argument("--max-packets", type=int, help="最多处理多少个报文")
-    run.add_argument("--duration", type=float, help="运行多少秒后停止")
-    run.add_argument("--no-llm", action="store_true", help="本次只检测，不调用 LLM")
-    run.add_argument(
-        "--agent-timeout", type=float, default=30.0, help="等待异步研判完成的最长秒数"
-    )
+    run.add_argument("--max-packets", type=int, help="实时模式最多处理报文数")
+    run.add_argument("--no-llm", action="store_true", help="只检测，不创建调查任务")
+    run.add_argument("--no-worker", action="store_true", help="只入队，不运行本地 Worker")
     run.set_defaults(func=cmd_run)
 
-    demo = sub.add_parser("demo", help="生成包含正常与异常流量的合成 PCAP")
-    demo.add_argument("--output", default="data/demo.pcap", help="输出 PCAP 路径")
+    demo = sub.add_parser("demo", help="生成合成 PCAP")
+    demo.add_argument("--output", default="data/demo.pcap")
     demo.set_defaults(func=cmd_demo)
 
-    analyze = sub.add_parser("analyze", parents=[common], help="调用 LLM API 研判事件")
-    analyze.add_argument("--event-id", help="只研判指定事件")
-    analyze.add_argument("--limit", type=int, default=50, help="最多处理多少条待研判事件")
+    serve = sub.add_parser("serve", parents=[common], help="启动 FastAPI 服务")
+    serve.add_argument("--host")
+    serve.add_argument("--port", type=int)
+    serve.set_defaults(func=cmd_serve)
+
+    worker = sub.add_parser("worker", parents=[common], help="运行持久化任务 Worker")
+    worker.add_argument("--once", action="store_true")
+    worker.add_argument("--max-jobs", type=int)
+    worker.set_defaults(func=cmd_worker)
+
+    analyze = sub.add_parser("analyze", parents=[common], help="执行调查任务")
+    analyze.add_argument("--incident-id")
+    analyze.add_argument("--limit", type=int, default=20)
     analyze.set_defaults(func=cmd_analyze)
 
-    interfaces = sub.add_parser("interfaces", help="列出实时抓包可用网卡")
+    interfaces = sub.add_parser("interfaces", help="列出抓包网卡")
     interfaces.set_defaults(func=cmd_interfaces)
 
-    events = sub.add_parser("events", parents=[common], help="查看最近告警")
+    events = sub.add_parser("events", parents=[common], help="查看检测事件")
     events.add_argument("--limit", type=int, default=20)
-    events.add_argument("--category", help="按 Flood / Replay / SensitiveInfo 过滤")
+    events.add_argument("--category")
     events.set_defaults(func=cmd_events)
 
-    assessments = sub.add_parser(
-        "assessments", parents=[common], help="查看最近的模型研判结果"
-    )
-    assessments.add_argument("--limit", type=int, default=20)
-    assessments.set_defaults(func=cmd_assessments)
+    incidents = sub.add_parser("incidents", parents=[common], help="查看 Incident")
+    incidents.add_argument("--limit", type=int, default=20)
+    incidents.set_defaults(func=cmd_incidents)
 
-    stats = sub.add_parser("stats", parents=[common], help="查看数据库统计")
+    investigations = sub.add_parser(
+        "investigations", parents=[common], help="查看调查结果"
+    )
+    investigations.add_argument("--limit", type=int, default=20)
+    investigations.set_defaults(func=cmd_investigations)
+
+    jobs = sub.add_parser("jobs", parents=[common], help="查看持久化任务")
+    jobs.add_argument("--limit", type=int, default=20)
+    jobs.set_defaults(func=cmd_jobs)
+
+    stats = sub.add_parser("stats", parents=[common], help="查看统计")
     stats.set_defaults(func=cmd_stats)
+
+    migrate = sub.add_parser(
+        "migrate", parents=[common], help="执行 Alembic 数据库迁移"
+    )
+    migrate.set_defaults(func=cmd_migrate)
+
+    evaluate = sub.add_parser("eval", parents=[common], help="运行 Smoke Eval")
+    evaluate.add_argument("--live", action="store_true", help="调用真实模型 API")
+    evaluate.add_argument("--suite")
+    evaluate.add_argument("--output-dir")
+    evaluate.set_defaults(func=cmd_eval)
     return parser
 
 
