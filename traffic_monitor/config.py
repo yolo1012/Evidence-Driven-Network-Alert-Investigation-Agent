@@ -8,8 +8,11 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, TypeVar
 
+from dotenv import load_dotenv
+
 
 T = TypeVar("T")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 @dataclass
@@ -115,6 +118,41 @@ def _resolve(value: str | None, base: Path) -> str | None:
     return str(path if path.is_absolute() else (base / path).resolve())
 
 
+def load_env_file(
+    path: str | Path, *, override: bool = False
+) -> bool:
+    """Load one dotenv file; existing process variables win by default."""
+    return load_dotenv(dotenv_path=Path(path), override=override)
+
+
+def load_project_env(
+    config_dir: str | Path | None = None,
+) -> Path | None:
+    """Load the nearest project ``.env`` without overwriting shell variables."""
+    explicit = os.getenv("TRAFFIC_MONITOR_ENV_FILE")
+    if explicit:
+        target = Path(explicit).expanduser().resolve()
+        load_env_file(target)
+        return target
+
+    candidates: list[Path] = []
+    if config_dir is not None:
+        config_path = Path(config_dir).resolve()
+        candidates.extend((config_path.parent / ".env", config_path / ".env"))
+    candidates.extend((Path.cwd() / ".env", PROJECT_ROOT / ".env"))
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if resolved.is_file():
+            load_env_file(resolved)
+            return resolved
+    return None
+
+
 def load_config(path: str | Path) -> Config:
     path = Path(path)
     if not path.is_file():
@@ -123,6 +161,7 @@ def load_config(path: str | Path) -> Config:
         )
     raw = json.loads(path.read_text(encoding="utf-8"))
     base = path.resolve().parent
+    load_project_env(base)
     config = Config(
         capture=_build(CaptureConfig, raw.get("capture", {})),
         storage=_build(StorageConfig, raw.get("storage", {})),
