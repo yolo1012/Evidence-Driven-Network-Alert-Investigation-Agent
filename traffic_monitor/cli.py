@@ -104,7 +104,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         if config.llm.enabled and not args.no_worker and result.get("jobs", 0):
             worker_results = []
             worker = application.build_worker()
-            for _ in range(result["jobs"]):
+            total_jobs = result["jobs"]
+            for index in range(total_jobs):
+                print(f"[worker] {index + 1}/{total_jobs}")
                 outcome = worker.run_once()
                 if outcome is not None:
                     worker_results.append(outcome)

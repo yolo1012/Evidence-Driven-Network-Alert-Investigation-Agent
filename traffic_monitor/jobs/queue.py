@@ -6,12 +6,12 @@ import time
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from ..config import QueueConfig
 from ..storage.database import Database
-from ..storage.orm import JobRecord
+from ..storage.orm import InvestigationRecord, JobRecord
 from ..storage.serializers import job_dict
 
 
@@ -82,6 +82,20 @@ class JobQueue:
                 )
             ).all()
             for row in expired:
+                incident_id = row.payload.get("incident_id")
+                if incident_id:
+                    session.execute(
+                        update(InvestigationRecord)
+                        .where(
+                            InvestigationRecord.incident_id == incident_id,
+                            InvestigationRecord.status == "running",
+                        )
+                        .values(
+                            status="abandoned",
+                            completed_at=now,
+                            error="worker lease expired before completion",
+                        )
+                    )
                 row.status = "retrying"
                 row.lease_owner = None
                 row.lease_expires_at = None

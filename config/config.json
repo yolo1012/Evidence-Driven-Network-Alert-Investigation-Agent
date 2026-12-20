@@ -50,7 +50,7 @@
     "window_seconds": 300
   },
   "queue": {
-    "lease_seconds": 300.0,
+    "lease_seconds": 60.0,
     "poll_seconds": 0.5,
     "max_attempts": 3
   },
