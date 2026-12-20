@@ -1,0 +1,2 @@
+# 仅 Windows 实时抓包需要；离线 PCAP 回放和单元测试只用 Python 标准库。
+scapy>=2.6.1

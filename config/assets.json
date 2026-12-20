@@ -1,0 +1,20 @@
+{
+  "10.0.0.50": {
+    "id": "ASSET-17",
+    "name": "web-server-01",
+    "role": "web",
+    "owner": "demo"
+  },
+  "10.0.0.60": {
+    "id": "ASSET-23",
+    "name": "api-server-01",
+    "role": "api",
+    "owner": "demo"
+  },
+  "10.0.1.10": {
+    "id": "ASSET-31",
+    "name": "office-pc-01",
+    "role": "endpoint",
+    "owner": "demo"
+  }
+}

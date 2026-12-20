@@ -1,0 +1,10 @@
+# 示例敏感信息字典。实际使用时请按业务规则替换或扩展。
+# 格式：kind:name:value
+#   literal: 字面量（UTF-8 文本，也按 UTF-8 字节匹配）
+#   regex:   Python 正则表达式
+# 注意：命中的原文不会写入告警，只记录规则名、命中数量和 payload 哈希。
+
+regex:CN_ID_CARD:(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)
+regex:CN_MOBILE:(?<!\d)1[3-9]\d{9}(?!\d)
+regex:BANK_CARD:(?<!\d)(?:62\d{14,17}|4\d{15}|5[1-5]\d{14})(?!\d)
+literal:DEMO_SECRET:DEMO_SECRET

@@ -1,0 +1,62 @@
+{
+  "capture": {
+    "interface": null,
+    "pcap": null,
+    "promiscuous": true,
+    "snaplen": 65535,
+    "queue_size": 10000
+  },
+  "storage": {
+    "database": "../data/traffic.db",
+    "alerts_jsonl": "../data/alerts.jsonl"
+  },
+  "flood": {
+    "enabled": true,
+    "window_seconds": 1.0,
+    "cooldown_seconds": 10.0,
+    "syn_pps": 200.0,
+    "udp_pps": 1000.0,
+    "icmp_pps": 200.0,
+    "min_packets": 50,
+    "max_window_packets": 200000
+  },
+  "sensitive": {
+    "enabled": true,
+    "dictionary": "sensitive_dict.example.txt",
+    "cooldown_seconds": 30.0,
+    "max_matches_per_event": 10,
+    "max_payload_bytes": 8192
+  },
+  "replay": {
+    "enabled": true,
+    "seq_regression_threshold": 1000000,
+    "timestamp_regression_threshold": 1000,
+    "timestamp_rate_window_seconds": 30.0,
+    "timestamp_rate_factor": 10.0,
+    "timestamp_rate_min_delta": 10000,
+    "timestamp_rate_min_samples": 5,
+    "timestamp_rate_max_samples": 32,
+    "fingerprint_window_seconds": 60.0,
+    "fingerprint_cooldown_seconds": 5.0,
+    "max_fingerprints": 50000,
+    "window_seconds": 5.0,
+    "min_repeats": 3,
+    "cooldown_seconds": 10.0,
+    "max_tracked_flows": 50000,
+    "max_payloads_per_flow": 64,
+    "max_entries_per_payload": 16
+  },
+  "llm": {
+    "enabled": true,
+    "base_url": "https://api.openai.com/v1",
+    "model": "gpt-4o-mini",
+    "api_key_env": "LLM_API_KEY",
+    "timeout_seconds": 60.0,
+    "max_retries": 1,
+    "temperature": 0.1,
+    "max_tokens": 800,
+    "max_history_events": 5,
+    "assets": "assets.json",
+    "runbook": "runbooks.md"
+  }
+}
