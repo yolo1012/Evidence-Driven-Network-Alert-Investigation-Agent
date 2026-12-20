@@ -9,3 +9,5 @@ data/*.db-*
 data/*.jsonl
 data/*.pcap
 data/*.pcapng
+data/eval/
+data/uploads/
