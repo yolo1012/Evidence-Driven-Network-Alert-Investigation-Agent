@@ -60,9 +60,19 @@ class Verifier:
             response = self.client.complete(messages)
             parsed = parse_json_object(
                 response.content,
-                preferred_fields=("decision", "issues", "unsupported_findings"),
+                preferred_fields=(
+                    "decision",
+                    "issues",
+                    "unsupported_findings",
+                    "finding_reviews",
+                ),
             )
             result = VerifierResult.model_validate(parsed)
+            review_issues = [
+                f"finding[{review.index}]: {review.issue or 'not supported by cited evidence'}"
+                for review in result.finding_reviews
+                if not review.supported
+            ]
             self.trace.write(
                 kind="model_call",
                 name="verifier",
@@ -77,7 +87,11 @@ class Verifier:
             )
             return VerificationOutcome(
                 decision=result.decision,
-                issues=[*result.issues, *result.unsupported_findings],
+                issues=[
+                    *result.issues,
+                    *result.unsupported_findings,
+                    *review_issues,
+                ],
                 raw_response=response.content,
                 usage=response.usage,
             )

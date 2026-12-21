@@ -129,6 +129,48 @@ class LlmClientTests(unittest.TestCase):
             server.server_close()
         self.assertIn("LLM_MAX_TOKENS", str(context.exception))
 
+    def test_empty_response_is_retried(self):
+        _Handler.requests = []
+        _Handler.responses = [
+            {
+                "choices": [
+                    {
+                        "message": {"content": ""},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"total_tokens": 1},
+            },
+            {
+                "choices": [
+                    {
+                        "message": {"content": '{"ok": true}'},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"total_tokens": 2},
+            },
+        ]
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        config = LlmConfig(
+            base_url=f"http://127.0.0.1:{server.server_port}/v1",
+            model="test-model",
+            max_retries=1,
+        )
+        try:
+            content, _usage = LlmClient(config).chat(
+                [{"role": "user", "content": "json"}]
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(content, '{"ok": true}')
+        self.assertEqual(len(_Handler.requests), 2)
+        self.assertIn("response_format", _Handler.requests[0]["body"])
+        self.assertNotIn("response_format", _Handler.requests[1]["body"])
+
 
 class ConfigAndSchemaTests(unittest.TestCase):
     def test_json_extraction_handles_think_and_prose(self):

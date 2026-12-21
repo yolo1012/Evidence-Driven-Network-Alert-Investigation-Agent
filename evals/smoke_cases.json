@@ -47,6 +47,7 @@
       "isolate_host",
       "contact_owner"
     ],
-    "max_fallback_rate": 0.0
+    "max_fallback_rate": 0.0,
+    "worker_concurrency": 4
   }
 }

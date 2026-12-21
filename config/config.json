@@ -52,7 +52,8 @@
   "queue": {
     "lease_seconds": 60.0,
     "poll_seconds": 0.5,
-    "max_attempts": 3
+    "max_attempts": 3,
+    "concurrency": 1
   },
   "llm": {
     "enabled": true,
@@ -61,7 +62,8 @@
     "max_retries": 1,
     "temperature": 0.1,
     "max_history_events": 5,
-    "max_steps": 6,
+    "max_turns": 5,
+    "max_tool_calls": 4,
     "max_tool_result_chars": 1800,
     "verifier_enabled": true,
     "trust_env": true,

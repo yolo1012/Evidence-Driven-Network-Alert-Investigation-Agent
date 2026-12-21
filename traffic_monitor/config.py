@@ -79,9 +79,10 @@ class IncidentConfig:
 
 @dataclass
 class QueueConfig:
-    lease_seconds: float = 300.0
+    lease_seconds: float = 60.0
     poll_seconds: float = 0.5
     max_attempts: int = 3
+    concurrency: int = 1
 
 
 @dataclass
@@ -105,7 +106,8 @@ class LlmConfig:
     # Provider-specific JSON fields, e.g. {"thinking": {"type": "disabled"}}.
     extra_body: dict[str, Any] = field(default_factory=dict)
     max_history_events: int = 5
-    max_steps: int = 6
+    max_turns: int = 5
+    max_tool_calls: int = 4
     max_tool_result_chars: int = 1800
     verifier_enabled: bool = True
     trust_env: bool = True

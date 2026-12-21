@@ -14,7 +14,7 @@ from ..config import load_config
 from ..container import Application
 from ..demo import generate_demo_pcap
 from ..domain.schemas import FeedbackCreate
-from ..storage.orm import InvestigationRecord, TraceRecord
+from ..storage.orm import EvidenceRecord, InvestigationRecord, TraceRecord
 from ..storage.serializers import (
     investigation_dict,
     job_dict,
@@ -39,7 +39,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     application = Application(config)
     app = FastAPI(
         title="Traffic Investigation Agent API",
-        version="0.3.0",
+        version="0.4.0",
         description="Event -> Incident -> Tool Calling investigation -> Verifier -> Policy",
     )
     app.state.application = application
@@ -106,6 +106,20 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="incident not found")
         return incident
 
+    @app.get("/api/v1/incidents/{incident_id}/graph")
+    def get_incident_graph(
+        incident_id: str,
+        app_ctx: AppDep,
+        max_nodes: int = 80,
+        max_edges: int = 160,
+    ) -> dict:
+        graph = app_ctx.graph.build(
+            incident_id, max_nodes=max_nodes, max_edges=max_edges
+        )
+        if graph is None:
+            raise HTTPException(status_code=404, detail="incident not found")
+        return graph
+
     @app.post("/api/v1/incidents/{incident_id}/investigate")
     def investigate(incident_id: str, app_ctx: AppDep) -> dict:
         try:
@@ -122,6 +136,36 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             if row is None:
                 raise HTTPException(status_code=404, detail="investigation not found")
             return investigation_dict(row)
+
+    @app.get("/api/v1/investigations/{investigation_id}/evidence")
+    def get_investigation_evidence(
+        investigation_id: str, app_ctx: AppDep
+    ) -> dict:
+        with app_ctx.database.session() as session:
+            if session.get(InvestigationRecord, investigation_id) is None:
+                raise HTTPException(
+                    status_code=404, detail="investigation not found"
+                )
+            rows = session.scalars(
+                select(EvidenceRecord)
+                .where(EvidenceRecord.investigation_id == investigation_id)
+                .order_by(EvidenceRecord.created_at)
+            ).all()
+            return {
+                "investigation_id": investigation_id,
+                "evidence": [
+                    {
+                        "ref": row.ref,
+                        "kind": row.kind,
+                        "source_id": row.source_id,
+                        "title": row.title,
+                        "content": row.content,
+                        "sha256": row.sha256,
+                        "trust_level": row.trust_level,
+                    }
+                    for row in rows
+                ],
+            }
 
     @app.get("/api/v1/investigations/{investigation_id}/trace")
     def get_trace(investigation_id: str, app_ctx: AppDep) -> dict:

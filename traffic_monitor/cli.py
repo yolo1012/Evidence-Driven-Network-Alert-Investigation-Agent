@@ -105,13 +105,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             worker_results = []
             worker = application.build_worker()
             total_jobs = result["jobs"]
-            for index in range(total_jobs):
-                print(f"[worker] {index + 1}/{total_jobs}")
-                outcome = worker.run_once()
-                if outcome is not None:
-                    worker_results.append(outcome)
-                if outcome is not None and outcome["status"] != "succeeded":
-                    break
+            print(
+                f"[worker] processing {total_jobs} jobs "
+                f"with concurrency={args.concurrency}"
+            )
+            processed = worker.run_forever(
+                max_jobs=total_jobs, concurrency=args.concurrency
+            )
+            worker_results = [{"processed": processed}]
         _print(
             {
                 "ingestion": result,
@@ -146,7 +147,9 @@ def cmd_worker(args: argparse.Namespace) -> int:
             outcome = worker.run_once()
             _print({"processed": 1 if outcome else 0, "outcome": outcome})
             return 0
-        processed = worker.run_forever(max_jobs=args.max_jobs)
+        processed = worker.run_forever(
+            max_jobs=args.max_jobs, concurrency=args.concurrency
+        )
         _print({"processed": processed})
         return 0
     finally:
@@ -286,6 +289,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-packets", type=int, help="实时模式最多处理报文数")
     run.add_argument("--no-llm", action="store_true", help="只检测，不创建调查任务")
     run.add_argument("--no-worker", action="store_true", help="只入队，不运行本地 Worker")
+    run.add_argument("--concurrency", type=int, default=2, help="内联 Worker 并发数")
     run.set_defaults(func=cmd_run)
 
     demo = sub.add_parser("demo", help="生成合成 PCAP")
@@ -300,6 +304,7 @@ def build_parser() -> argparse.ArgumentParser:
     worker = sub.add_parser("worker", parents=[common], help="运行持久化任务 Worker")
     worker.add_argument("--once", action="store_true")
     worker.add_argument("--max-jobs", type=int)
+    worker.add_argument("--concurrency", type=int, default=1)
     worker.set_defaults(func=cmd_worker)
 
     analyze = sub.add_parser("analyze", parents=[common], help="执行调查任务")

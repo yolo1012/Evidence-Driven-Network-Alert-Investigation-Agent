@@ -104,45 +104,70 @@ class JobQueue:
                 row.last_error = (row.last_error + "; lease expired").strip("; ")
             session.flush()
 
-            row = session.scalar(
-                select(JobRecord)
+            candidate_id = (
+                select(JobRecord.job_id)
                 .where(
                     JobRecord.status.in_(("queued", "retrying")),
                     JobRecord.available_at <= now,
                 )
                 .order_by(JobRecord.priority, JobRecord.available_at)
                 .limit(1)
+                .scalar_subquery()
             )
+            row = session.execute(
+                update(JobRecord)
+                .where(JobRecord.job_id == candidate_id)
+                .values(
+                    status="running",
+                    attempts=JobRecord.attempts + 1,
+                    lease_owner=worker_id,
+                    lease_expires_at=now
+                    + max(0.01, self.config.lease_seconds),
+                    heartbeat_at=now,
+                    updated_at=now,
+                )
+                .returning(JobRecord)
+            ).scalar_one_or_none()
             if row is None:
                 return None
-            row.status = "running"
-            row.attempts += 1
-            row.lease_owner = worker_id
-            row.lease_expires_at = now + max(0.01, self.config.lease_seconds)
-            row.heartbeat_at = now
-            row.updated_at = now
-            session.flush()
             return job_dict(row)
 
-    def complete(self, job_id: str, result: dict[str, Any]) -> None:
+    def complete(
+        self,
+        job_id: str,
+        result: dict[str, Any],
+        *,
+        worker_id: str | None = None,
+    ) -> bool:
         now = time.time()
         with self.database.session() as session:
             row = session.get(JobRecord, job_id)
             if row is None:
-                return
+                return False
+            if worker_id is not None and row.lease_owner != worker_id:
+                return False
             row.status = "succeeded"
             row.result = result
             row.lease_owner = None
             row.lease_expires_at = None
             row.last_error = ""
             row.updated_at = now
+            return True
 
-    def fail(self, job_id: str, error: str) -> str:
+    def fail(
+        self,
+        job_id: str,
+        error: str,
+        *,
+        worker_id: str | None = None,
+    ) -> str:
         now = time.time()
         with self.database.session() as session:
             row = session.get(JobRecord, job_id)
             if row is None:
                 return "missing"
+            if worker_id is not None and row.lease_owner != worker_id:
+                return "lease_lost"
             row.last_error = error[:4000]
             row.lease_owner = None
             row.lease_expires_at = None

@@ -1,7 +1,7 @@
 # 项目代码导读
 
-> 对应版本：`0.3.0`  
-> 适用环境：Conda `NetMonitor`  
+> 对应版本：`0.4.0`
+> 适用环境：Conda `NetMonitor`
 > 阅读目标：理解当前后端的分层、数据流、关键实现、扩展方式与已知边界。
 
 ## 1. 先用一句话理解这个项目
@@ -425,12 +425,13 @@ manual-investigate:{incident_id}:{当前分钟}
 `claim(worker_id)` 会：
 
 1. 找回已经过期但仍处于 `running` 的任务，改成 `retrying`。
-2. 选择 `queued` 或 `retrying` 且 `available_at <= now` 的任务。
-3. 按 priority、available_at 排序。
-4. 把任务设为 `running`，增加 attempts。
-5. 写入 lease_owner 和 lease_expires_at。
+2. 使用单条 `UPDATE ... WHERE job_id=(SELECT ... LIMIT 1) RETURNING ...`
+   原子选择并更新 `queued` / `retrying` 任务。
+3. 增加 attempts，写入 lease_owner、lease_expires_at 和 heartbeat_at。
+4. 正常完成或失败时校验 lease_owner，防止过期 Worker 覆盖新租约结果。
 
 Worker 执行 Handler 时会启动后台心跳线程，周期性延长租约。
+`worker --concurrency N` 使用线程池并发领取多个 Job，每个执行线程拥有独立 worker_id。
 
 任务失败时：
 
@@ -482,7 +483,7 @@ sequenceDiagram
     W->>F: investigate(incident_id)
     F->>E: 注册 Incident / Event 基线证据
     F->>M: system + incident summary + tools
-    loop 最多 max_steps 次模型调用
+    loop 最多 max_turns 次模型调用、max_tool_calls 次工具调用
         M-->>F: tool_calls 或最终 JSON
         alt tool_calls
             F->>T: 校验并执行只读工具
@@ -506,7 +507,8 @@ sequenceDiagram
 
 ### 10.2 初始上下文
 
-系统不会一开始就把所有数据库内容塞给模型。初始 User Prompt 只包含 Incident 摘要：
+系统不会一开始就把所有数据库内容塞给模型。初始 User Prompt 包含 Incident 摘要
+和最多 20 条 Event 的关键统计与 ref：
 
 - Incident ID
 - title
@@ -514,17 +516,17 @@ sequenceDiagram
 - Event 数量
 - 包数
 - 严重度
-- 目的 IP
-- 协议
+- 目的 IP 和协议
+- 每条 Event 的 ref、源/目的端点、包数、pps 和严重度
 
-更详细的信息由模型调用工具获取。
+历史、资产、详细流特征、证据图、Runbook 和案件信息仍由模型调用工具获取。
 
 ### 10.3 工具预算与重复调用
 
-当前 `max_steps` 同时约束：
+当前拆分为两个参数：
 
-- 最大模型轮数。
-- 最大工具调用次数。
+- `max_turns`：最大模型轮数，默认 5。
+- `max_tool_calls`：最大工具调用次数，默认 4。
 
 工作流用：
 
@@ -561,12 +563,13 @@ asset:10.0.0.10
 flow:EVT-...
 kb:runbook:ab12cd34
 case:INV-...
+graph:INC-...
 ```
 
 EvidenceService 把内容序列化成文本并计算 SHA-256。它不执行命令，也不修改 Event 或
 Incident。
 
-### 10.5 七个只读工具
+### 10.5 八个只读工具
 
 | 工具 | 用途 | 证据类型 |
 |---|---|---|
@@ -575,6 +578,7 @@ Incident。
 | `search_related_events` | 按 IP 和时间范围找历史 Event | `history:` |
 | `get_asset` | 查询资产角色、负责人和重要度 | `asset:` |
 | `get_flow_features` | 查询某个 Event 的流统计和检测特征 | `flow:` |
+| `get_incident_graph` | 获取有界 Incident Evidence Graph | `graph:` |
 | `search_runbooks` | 检索研判手册章节 | `kb:runbook:` |
 | `search_similar_cases` | 检索人工确认案件 | `case:` |
 
@@ -583,22 +587,39 @@ Incident。
 
 ### 10.6 最终输出校验
 
-最终回答必须通过两层检查：
+最终回答必须通过三层检查：
 
-1. JSON 结构：
+1. JSON 与 Claim 结构：
 
 ```python
 InvestigationVerdict.model_validate(candidate)
 ```
 
+每条 `findings` 现在是：
+
+```json
+{"text": "具体结论", "evidence_refs": ["event:EVT-..."]}
+```
+
 `InvestigationVerdict` 使用 Pydantic，字段和枚举值都在
 `traffic_monitor/domain/schemas.py` 中定义。
 
-2. 证据引用：
+2. Evidence ref 校验：
 
 ```text
 每个 evidence_ref 必须已经注册，或存在于 evidence_items
 ```
+
+3. 确定性事实校验：
+
+`DeterministicFactChecker` 在调用 LLM Verifier 前检查：
+
+- Claim 至少有一个有效证据。
+- Claim 中 IP、端口、包数、pps、bps、字节数等直接事实能在所引证据中找到。
+- 历史统计声明必须引用 `history:` 或 `case:`。
+- 引用 `known=false` 资产时不能编造名称、负责人或业务属性。
+
+校验结果保存到 `deterministic_checks` 并写入 `deterministic_check` Trace。
 
 非法输出不会直接入库，而是把错误反馈给模型，在剩余步数中修正。
 
@@ -720,6 +741,8 @@ Policy Gate 是普通 Python 代码，不调用模型。
    - action 改为 `manual_review`
    - 要求人工批准
 4. `malicious` 或 `suspicious` 永远要求人工批准。
+5. 发现 Prompt Injection 信号时强制人工批准；若模型尝试将结论设为 `benign`，
+   会改为 `needs_review` 和 `collect_more_evidence`。
 
 Policy 不会执行任何网络操作，只修改和检查最终建议对象。
 
@@ -783,8 +806,10 @@ AppDep = Annotated[Application, Depends(_application)]
 | `POST /demo/ingest` | 生成并导入演示 PCAP | 否 |
 | `GET /jobs/{id}` | 查询任务状态 | 否 |
 | `GET /incidents` | 查询 Incident | 否 |
+| `GET /incidents/{id}/graph` | 查询 Evidence Graph | 否 |
 | `POST /incidents/{id}/investigate` | 手工创建调查 Job | 否 |
 | `GET /investigations/{id}` | 查询调查结果 | 否 |
+| `GET /investigations/{id}/evidence` | 查询该调查注册的证据 | 否 |
 | `GET /investigations/{id}/trace` | 查询执行轨迹 | 否 |
 | `POST /investigations/{id}/feedback` | 保存人工反馈 | 否 |
 

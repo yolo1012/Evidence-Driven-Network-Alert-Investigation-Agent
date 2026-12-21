@@ -12,13 +12,16 @@ from pydantic import ValidationError
 from ..config import Config
 from ..domain.schemas import InvestigationVerdict
 from ..services.evidence import EvidenceService
+from ..services.evidence_graph import EvidenceGraphService
 from ..services.incidents import IncidentService
 from ..services.knowledge import KnowledgeService
+from ..services.security import SecurityInspector
 from ..services.trace import TraceWriter
 from ..storage.database import Database
 from ..storage.orm import InvestigationRecord
 from ..storage.serializers import investigation_dict
 from .client import LlmClient
+from .fact_check import DeterministicFactChecker
 from .policy import PolicyGate
 from .prompts import (
     INVESTIGATION_SYSTEM_PROMPT,
@@ -31,7 +34,7 @@ from .tools import ToolRegistry
 from .verifier import Verifier
 
 
-PROMPT_VERSION = "incident-investigator-v1"
+PROMPT_VERSION = "incident-investigator-v2"
 
 
 def _merge_usage(total: dict[str, Any], usage: dict[str, Any]) -> None:
@@ -53,6 +56,8 @@ class InvestigationWorkflow:
         config: Config,
         incidents: IncidentService,
         evidence: EvidenceService,
+        graph: EvidenceGraphService,
+        security: SecurityInspector,
         knowledge: KnowledgeService,
         trace: TraceWriter,
         client: LlmClient,
@@ -61,10 +66,13 @@ class InvestigationWorkflow:
         self.config = config
         self.incidents = incidents
         self.evidence = evidence
+        self.graph = graph
+        self.security = security
         self.knowledge = knowledge
         self.trace = trace
         self.client = client
         self.verifier = Verifier(client, evidence, trace, config.llm)
+        self.fact_checker = DeterministicFactChecker(evidence, trace)
         self.policy = PolicyGate()
 
     def _validate_refs(
@@ -144,6 +152,8 @@ class InvestigationWorkflow:
             self.incidents,
             self.evidence,
             self.knowledge,
+            self.graph,
+            self.security,
             self.trace,
             incident_id=incident_id,
             investigation_id=investigation_id,
@@ -159,11 +169,13 @@ class InvestigationWorkflow:
         last_error = ""
         verifier_decision = "not_run"
         verifier_issues: list[str] = []
+        deterministic_checks: list[dict[str, Any]] = []
+        deterministic_passed = True
         tool_calls_used = 0
         seen_tool_calls: set[str] = set()
-        max_tool_calls = max(1, self.config.llm.max_steps)
+        max_tool_calls = max(1, self.config.llm.max_tool_calls)
 
-        for step in range(max(1, self.config.llm.max_steps)):
+        for step in range(max(1, self.config.llm.max_turns)):
             try:
                 response = self._call_model(
                     messages,
@@ -183,6 +195,31 @@ class InvestigationWorkflow:
             raw_response = response.content
 
             if response.tool_calls:
+                if response.content.strip():
+                    try:
+                        early_candidate = parse_json_object(response.content)
+                        early_errors = validate_verdict(early_candidate)
+                        if not early_errors:
+                            early_candidate = InvestigationVerdict.model_validate(
+                                early_candidate
+                            ).model_dump()
+                            early_errors = self._validate_refs(
+                                early_candidate, tools
+                            )
+                        if not early_errors:
+                            early_check = self.fact_checker.check(
+                                early_candidate,
+                                incident_id=incident_id,
+                                investigation_id=investigation_id,
+                            )
+                            deterministic_checks = early_check.checks
+                            deterministic_passed = not early_check.errors
+                            early_errors = early_check.errors
+                        if not early_errors:
+                            verdict = early_candidate
+                            break
+                    except (ValueError, ValidationError):
+                        pass
                 messages.append(
                     {
                         "role": "assistant",
@@ -235,16 +272,30 @@ class InvestigationWorkflow:
 
             try:
                 candidate = parse_json_object(response.content)
-                errors = self._validate_refs(candidate, tools)
+                errors = validate_verdict(candidate)
             except ValueError as exc:
                 candidate = {}
                 errors = [f"不是合法 JSON：{exc}"]
             if not errors:
                 try:
-                    verdict = InvestigationVerdict.model_validate(candidate).model_dump()
-                    break
+                    candidate = InvestigationVerdict.model_validate(
+                        candidate
+                    ).model_dump()
+                    errors = self._validate_refs(candidate, tools)
                 except ValidationError as exc:
                     errors = [str(exc)]
+            if not errors:
+                checked = self.fact_checker.check(
+                    candidate,
+                    incident_id=incident_id,
+                    investigation_id=investigation_id,
+                )
+                deterministic_checks = checked.checks
+                deterministic_passed = not checked.errors
+                errors = checked.errors
+            if not errors:
+                verdict = candidate
+                break
             last_error = "模型输出不合法：" + "；".join(errors)
             messages.extend(
                 [
@@ -258,6 +309,13 @@ class InvestigationWorkflow:
             verdict = fallback_incident_verdict(
                 incident, last_error or "调查未在步数预算内形成合法结论"
             )
+            checked = self.fact_checker.check(
+                verdict,
+                incident_id=incident_id,
+                investigation_id=investigation_id,
+            )
+            deterministic_checks = checked.checks
+            deterministic_passed = not checked.errors
 
         outcome = self.verifier.verify(
             incident=incident,
@@ -285,11 +343,25 @@ class InvestigationWorkflow:
                     usage=usage,
                 )
                 repaired_value = parse_json_object(repaired.content)
-                repaired_errors = self._validate_refs(repaired_value, tools)
+                repaired_errors = validate_verdict(repaired_value)
                 if not repaired_errors:
-                    verdict = InvestigationVerdict.model_validate(
+                    repaired_value = InvestigationVerdict.model_validate(
                         repaired_value
                     ).model_dump()
+                    repaired_errors = self._validate_refs(
+                        repaired_value, tools
+                    )
+                if not repaired_errors:
+                    repaired_check = self.fact_checker.check(
+                        repaired_value,
+                        incident_id=incident_id,
+                        investigation_id=investigation_id,
+                    )
+                    deterministic_checks = repaired_check.checks
+                    deterministic_passed = not repaired_check.errors
+                    repaired_errors = repaired_check.errors
+                if not repaired_errors:
+                    verdict = repaired_value
                     raw_response = repaired.content
                     second = self.verifier.verify(
                         incident=incident,
@@ -310,6 +382,8 @@ class InvestigationWorkflow:
             verdict,
             verifier_decision=verifier_decision,
             fallback=fallback,
+            deterministic_passed=deterministic_passed,
+            security_flags=sorted(tools.security_flags),
         )
         completed_at = time.time()
         with self.database.session() as session:
@@ -329,6 +403,8 @@ class InvestigationWorkflow:
             row.verifier_decision = verifier_decision
             row.verifier_issues = verifier_issues
             row.policy_checks = policy_checks
+            row.deterministic_checks = deterministic_checks
+            row.security_flags = sorted(tools.security_flags)
             row.raw_response = raw_response[:32000]
             row.usage = usage
             row.error = last_error[:4000]

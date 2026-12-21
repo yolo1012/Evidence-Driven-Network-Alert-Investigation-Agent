@@ -48,11 +48,16 @@ Investigation + Trace + Feedback
 - Event 到 Incident 的确定性聚合，保留事件时间线、IP、协议、严重度和统计信息。
 - SQLAlchemy 2 数据模型、Alembic 迁移和 SQLite WAL 模式。
 - 持久化任务队列：幂等键、Worker 租约、过期恢复、有限重试和死信状态。
+- SQLite 原子任务领取、租约归属校验和多线程 Worker 并发。
 - OpenAI-compatible 模型 API 和原生 Tool Calling。
 - Pydantic 工具参数校验与调查结论校验。
 - 证据 Registry，支持 `incident:`、`event:`、`history:`、`asset:`、`flow:`、
   `kb:`、`case:` 等引用类型。
 - 独立 Verifier：检查证据支持、事实矛盾和无依据结论；允许一次修复。
+- Claim 级 findings：每条结论单独绑定 evidence_refs。
+- 确定性事实检查：拦截错误 IP、端口、计数、无依据历史统计和未知资产编造。
+- Evidence Graph：按 Incident、Event、IP、协议、攻击类型和历史关联生成有界图。
+- Prompt Injection 检测与安全 Policy：注入文本不能迫使模型将事件判定为 benign。
 - 确定性 Policy Gate：模型只能给建议，不能自动执行封禁或隔离。
 - 完整 Trace：模型调用、Token、工具调用、Verifier、修复和耗时。
 - 人工反馈接口，可将确认案件保存为后续相似案件检索的知识来源。
@@ -68,6 +73,7 @@ Investigation + Trace + Feedback
 - `get_flow_features`
 - `search_runbooks`
 - `search_similar_cases`
+- `get_incident_graph`
 
 ## Conda 环境
 
@@ -166,7 +172,7 @@ python -m traffic_monitor run --pcap data/demo.pcap --no-worker
 
 ```powershell
 python -m traffic_monitor worker --once
-python -m traffic_monitor worker
+python -m traffic_monitor worker --max-jobs 8 --concurrency 4
 ```
 
 ## FastAPI 后端
@@ -192,8 +198,10 @@ POST /api/v1/demo/ingest
 GET  /api/v1/jobs/{job_id}
 GET  /api/v1/incidents
 GET  /api/v1/incidents/{incident_id}
+GET  /api/v1/incidents/{incident_id}/graph
 POST /api/v1/incidents/{incident_id}/investigate
 GET  /api/v1/investigations/{investigation_id}
+GET  /api/v1/investigations/{investigation_id}/evidence
 GET  /api/v1/investigations/{investigation_id}/trace
 POST /api/v1/investigations/{investigation_id}/feedback
 ```
@@ -248,8 +256,9 @@ data/eval/latest.json
 data/eval/latest.md
 ```
 
-Live 报告记录检测通过率、Schema 合法率、证据有效引用率、结论可接受率、Policy
-安全率、Verifier 完成率、平均工具调用数、平均模型调用数、Token 和耗时。模型名称、
+Live 报告记录检测通过率、Schema 合法率、证据有效引用率、Claim 合法率、确定性校验
+通过率、结论可接受率、Policy 安全率、Verifier 完成率、平均工具调用数、平均模型调用数、
+Token、并发数和耗时。模型名称、
 Prompt 版本也保存在数据库中，方便后续建立固定评测体系时做回归对比。
 
 ## 测试
@@ -293,7 +302,7 @@ tests/
 - 模型输出是调查建议，不会自动阻断、封禁或隔离主机。
 - 未解密的 TLS/SSH 载荷无法进行内容分析。
 - Runbook 和案件检索目前使用轻量词法匹配，尚未接入 Embedding、Rerank 和 Milvus。
-- 当前没有前端、Docker、PostgreSQL 或生产级并发调度。
+- 当前没有前端、Docker、PostgreSQL 或跨进程分布式调度；Worker 并发基于本地 SQLite。
 - Live Smoke 使用真实模型 API，Token 成本和延迟取决于供应商；默认关闭推理模式。
 
 ## 简历描述参考
@@ -301,6 +310,8 @@ tests/
 - 将单次告警分类升级为 Incident 调查后端，设计 Event 聚合、证据 Registry、原生
   Tool Calling、独立 Verifier 和确定性 Policy Gate，限制调查步数与重复工具调用。
 - 实现基于 SQLite 的持久化任务队列，支持幂等键、租约、过期任务恢复、有限重试和
-  死信状态，并将模型、工具和复核过程写入完整 Trace。
+  死信状态，并通过原子领取与多 Worker 并发避免重复执行。
+- 将模型结论升级为 Claim 级证据引用，增加确定性事实校验、Evidence Graph、
+  Prompt Injection 检测与 Policy Gate，阻止无依据推断和未审批高风险动作。
 - 构建 FastAPI、SQLAlchemy 2 和 Alembic 后端及 Smoke Eval，使用 Fake Model 完成
   自动化测试，并通过真实 DeepSeek API 验证端到端调查链路。

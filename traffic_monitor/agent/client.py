@@ -81,21 +81,33 @@ class LlmClient:
     ) -> LlmResponse:
         if time.time() < self._unavailable_until:
             raise LlmError(self._last_transport_error or "模型 API 暂不可达")
-        try:
-            return self._post(
-                messages, tools=tools, response_format=response_format
-            )
-        except LlmError as exc:
-            message = str(exc)
-            if message.startswith("API 不可达"):
-                self._unavailable_until = time.time() + 15.0
-                self._last_transport_error = message
-                raise
-            if "HTTP 400" in message and response_format:
+        use_response_format = response_format
+        retries_left = max(0, self.config.max_retries)
+        while True:
+            try:
                 return self._post(
-                    messages, tools=tools, response_format=False
+                    messages,
+                    tools=tools,
+                    response_format=use_response_format,
                 )
-            raise
+            except LlmError as exc:
+                message = str(exc)
+                if message.startswith("API 不可达"):
+                    self._unavailable_until = time.time() + 15.0
+                    self._last_transport_error = message
+                    raise
+                if "HTTP 400" in message and use_response_format:
+                    use_response_format = False
+                    continue
+                if "返回了空内容" in message:
+                    if use_response_format:
+                        use_response_format = False
+                        continue
+                    if retries_left > 0:
+                        retries_left -= 1
+                        time.sleep(0.25)
+                        continue
+                raise
 
     def chat(self, messages: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
         response = self.complete(messages)

@@ -84,8 +84,20 @@ def validate_verdict(data: dict[str, Any]) -> list[str]:
     findings = data.get("findings")
     if not isinstance(findings, list) or not findings:
         errors.append("findings 必须是非空数组")
-    elif not all(isinstance(item, str) and item.strip() for item in findings):
-        errors.append("findings 中每一项必须是非空字符串")
+    else:
+        for index, item in enumerate(findings):
+            if not isinstance(item, dict):
+                errors.append(f"findings[{index}] 必须是 Claim 对象")
+                continue
+            if not isinstance(item.get("text"), str) or not item["text"].strip():
+                errors.append(f"findings[{index}].text 不能为空")
+            refs = item.get("evidence_refs")
+            if not isinstance(refs, list) or not refs or not all(
+                isinstance(ref, str) and ref.strip() for ref in refs
+            ):
+                errors.append(
+                    f"findings[{index}].evidence_refs 必须是非空字符串数组"
+                )
 
     uncertainties = data.get("uncertainties")
     if not isinstance(uncertainties, list):
@@ -109,10 +121,24 @@ def fallback_verdict(event: dict[str, Any], reason: str) -> dict[str, Any]:
         "risk_level": risk,
         "evidence_refs": [f"event:{event.get('event_id', 'unknown-event')}"],
         "findings": [
-            f"规则引擎产生 {event.get('category', 'unknown')}/"
-            f"{event.get('sub_type', 'unknown')} 事件",
-            f"观测值：{event.get('packet_count', 0)} 包，"
-            f"{event.get('pps', 0)} pps",
+            {
+                "text": (
+                    f"规则引擎产生 {event.get('category', 'unknown')}/"
+                    f"{event.get('sub_type', 'unknown')} 事件"
+                ),
+                "evidence_refs": [
+                    f"event:{event.get('event_id', 'unknown-event')}"
+                ],
+            },
+            {
+                "text": (
+                    f"观测值：{event.get('packet_count', 0)} 包，"
+                    f"{event.get('pps', 0)} pps"
+                ),
+                "evidence_refs": [
+                    f"event:{event.get('event_id', 'unknown-event')}"
+                ],
+            },
         ],
         "uncertainties": [
             reason or "模型研判不可用",
@@ -138,9 +164,19 @@ def fallback_incident_verdict(
         "risk_level": "high" if severity <= 3 else "medium",
         "evidence_refs": [f"incident:{incident['incident_id']}"],
         "findings": [
-            f"规则检测生成 {incident.get('event_count', 0)} 条关联事件",
-            f"主要类别为 {incident.get('primary_category', 'unknown')}，"
-            f"涉及目的地址 {', '.join(incident.get('dst_ips', []))}",
+            {
+                "text": (
+                    f"规则检测生成 {incident.get('event_count', 0)} 条关联事件"
+                ),
+                "evidence_refs": [f"incident:{incident['incident_id']}"],
+            },
+            {
+                "text": (
+                    f"主要类别为 {incident.get('primary_category', 'unknown')}，"
+                    f"涉及目的地址 {', '.join(incident.get('dst_ips', []))}"
+                ),
+                "evidence_refs": [f"incident:{incident['incident_id']}"],
+            },
         ],
         "uncertainties": [
             reason or "模型调查不可用",
