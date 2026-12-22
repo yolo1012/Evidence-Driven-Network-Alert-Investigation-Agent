@@ -1,4 +1,4 @@
-"""Worker process for durable backend jobs."""
+"""Worker runtime with concurrent execution, heartbeats and metrics."""
 
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 from ..config import QueueConfig
-from .queue import JobQueue
+from ..observability import log_context, record_job
+from .queue import JobQueue, LeaseLostError
 
 logger = logging.getLogger(__name__)
 Handler = Callable[[dict], dict]
@@ -35,21 +36,41 @@ class JobWorker:
         job = self.queue.claim(claim_owner)
         if job is None:
             return None
+        with log_context(
+            worker_id=claim_owner,
+            job_id=job["job_id"],
+            job_type=job["job_type"],
+            incident_id=job.get("payload", {}).get("incident_id"),
+            lease_version=job.get("lease_version"),
+        ):
+            return self._execute_claimed(job, claim_owner)
+
+    def _execute_claimed(self, job: dict, claim_owner: str) -> dict:
+        started = time.perf_counter()
+        lease_version = int(job.get("lease_version", 0))
         handler = self.handlers.get(job["job_type"])
         if handler is None:
-            self.queue.fail(
+            status = self.queue.fail(
                 job["job_id"],
                 f"no handler for job type {job['job_type']}",
                 worker_id=claim_owner,
+                lease_version=lease_version,
+                permanent=True,
             )
-            return {"job_id": job["job_id"], "status": "dead_letter"}
-        try:
-            stop_heartbeat = threading.Event()
+            return self._finish(
+                job, status, started, error=status
+            )
 
+        stop_heartbeat = threading.Event()
+        try:
             def heartbeat() -> None:
                 interval = max(0.05, min(30.0, self.config.lease_seconds / 3))
                 while not stop_heartbeat.wait(interval):
-                    self.queue.heartbeat(job["job_id"], claim_owner)
+                    self.queue.heartbeat(
+                        job["job_id"],
+                        claim_owner,
+                        lease_version=lease_version,
+                    )
 
             heartbeat_thread = threading.Thread(
                 target=heartbeat,
@@ -61,30 +82,68 @@ class JobWorker:
             stop_heartbeat.set()
             heartbeat_thread.join(timeout=1.0)
             completed = self.queue.complete(
-                job["job_id"], result, worker_id=claim_owner
+                job["job_id"],
+                result,
+                worker_id=claim_owner,
+                lease_version=lease_version,
             )
             if not completed:
-                return {
-                    "job_id": job["job_id"],
-                    "status": "lease_lost",
-                }
-            return {
-                "job_id": job["job_id"],
-                "status": "succeeded",
-                "result": result,
-            }
-        except Exception as exc:
-            if "stop_heartbeat" in locals():
-                stop_heartbeat.set()
-            logger.exception("Job %s failed", job["job_id"])
-            status = self.queue.fail(
-                job["job_id"], str(exc), worker_id=claim_owner
+                return self._finish(
+                    job,
+                    "lease_lost",
+                    started,
+                    error="fencing token rejected during completion",
+                )
+            return self._finish(
+                job, "succeeded", started, result=result
             )
-            return {
-                "job_id": job["job_id"],
-                "status": status,
-                "error": str(exc),
-            }
+        except LeaseLostError as exc:
+            stop_heartbeat.set()
+            return self._finish(
+                job, "lease_lost", started, error=str(exc)
+            )
+        except Exception as exc:
+            stop_heartbeat.set()
+            status = self.queue.fail(
+                job["job_id"],
+                str(exc),
+                worker_id=claim_owner,
+                lease_version=lease_version,
+            )
+            logger.exception("Job processing failed")
+            return self._finish(
+                job, status, started, error=str(exc)
+            )
+
+    @staticmethod
+    def _finish(
+        job: dict,
+        status: str,
+        started: float,
+        *,
+        result: dict | None = None,
+        error: str | None = None,
+        **extra,
+    ) -> dict:
+        duration = time.perf_counter() - started
+        record_job(job["job_type"], status, duration)
+        log = logger.warning if status != "succeeded" else logger.info
+        log(
+            "Job %s finished with status=%s duration_ms=%.1f",
+            job["job_id"],
+            status,
+            duration * 1000,
+        )
+        outcome = {
+            "job_id": job["job_id"],
+            "status": status,
+            **extra,
+        }
+        if result is not None:
+            outcome["result"] = result
+        if error is not None:
+            outcome["error"] = error
+        return outcome
 
     def run_forever(
         self,

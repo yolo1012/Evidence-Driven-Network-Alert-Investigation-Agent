@@ -27,6 +27,7 @@ from ..services.trace import TraceWriter
 from ..storage.database import Database
 from ..storage.orm import EventRecord, IncidentEventRecord
 from ..storage.serializers import event_dict, incident_dict
+from ..observability import record_tool_call
 
 
 class _Args(BaseModel):
@@ -186,6 +187,7 @@ class ToolRegistry:
                 duration_ms=round((time.time() - started) * 1000, 3),
                 payload={"arguments": arguments, "ok": True},
             )
+            record_tool_call(name, "ok", time.time() - started)
             return result
         except (ValidationError, ValueError, TypeError) as exc:
             self.trace.write(
@@ -197,6 +199,7 @@ class ToolRegistry:
                 duration_ms=round((time.time() - started) * 1000, 3),
                 payload={"arguments": arguments, "ok": False, "error": str(exc)},
             )
+            record_tool_call(name, "error", time.time() - started)
             return {"ok": False, "error": str(exc)}
 
     def _tool_get_incident(self, incident_id: str) -> dict[str, Any]:

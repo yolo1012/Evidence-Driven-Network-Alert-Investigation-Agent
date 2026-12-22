@@ -86,6 +86,7 @@ def job_dict(row: JobRecord) -> dict[str, Any]:
         "available_at": row.available_at,
         "lease_owner": row.lease_owner,
         "lease_expires_at": row.lease_expires_at,
+        "lease_version": row.lease_version,
         "heartbeat_at": row.heartbeat_at,
         "last_error": row.last_error,
         "result": row.result,

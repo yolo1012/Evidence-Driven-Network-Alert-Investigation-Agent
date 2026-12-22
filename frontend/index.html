@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="流量告警调查台：从 PCAP 事件聚合到 Tool Calling、证据校验和人工反馈。"
+    />
+    <title>流量告警调查台</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' fill='%23152635'/%3E%3Cpath d='M5 25l6-7 5 4 9-12 6 5' fill='none' stroke='%238cc5ea' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='22' r='2.5' fill='%23d8902f'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="流量告警调查台首页">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 36 36" role="img">
+              <path d="M4 25.5 10.5 19l5 3.5L25 12l7 5" />
+              <circle cx="10.5" cy="19" r="2.2" />
+              <circle cx="15.5" cy="22.5" r="2.2" />
+              <circle cx="25" cy="12" r="2.2" />
+            </svg>
+          </span>
+          <span>
+            <strong>流量告警调查台</strong>
+            <small>从数据包到可验证结论</small>
+          </span>
+        </a>
+
+        <div class="system-status" id="systemStatus" aria-live="polite">
+          <span class="status-chip"><i></i><span>正在连接后端</span></span>
+        </div>
+
+        <div class="top-actions">
+          <button class="button button-secondary" id="refreshButton" type="button">
+            刷新数据
+          </button>
+          <button class="button button-primary" id="demoButton" type="button">
+            <span class="button-label">载入演示并调查</span>
+            <span class="spinner" aria-hidden="true"></span>
+          </button>
+        </div>
+      </header>
+
+      <section class="signal-strip" aria-label="系统统计">
+        <div class="signal-item">
+          <span>检测事件</span>
+          <strong id="statEvents">—</strong>
+          <small>Events</small>
+        </div>
+        <div class="signal-item">
+          <span>聚合案件</span>
+          <strong id="statIncidents">—</strong>
+          <small>Incidents</small>
+        </div>
+        <div class="signal-item">
+          <span>调查记录</span>
+          <strong id="statInvestigations">—</strong>
+          <small>Investigations</small>
+        </div>
+        <div class="signal-item">
+          <span>任务队列</span>
+          <strong id="statJobs">—</strong>
+          <small>Jobs</small>
+        </div>
+        <p class="signal-note" id="runNote">
+          载入演示数据后，系统会完成检测、聚合和 Model Tool Calling 调查。
+        </p>
+      </section>
+
+      <main class="workspace">
+        <aside class="incident-rail" aria-label="Incident 列表">
+          <div class="rail-heading">
+            <div>
+              <h2>Incident 轨道</h2>
+              <p id="incidentCount">正在读取</p>
+            </div>
+            <span class="live-dot" title="列表自动刷新"></span>
+          </div>
+
+          <div class="filter-row" role="group" aria-label="按告警类别筛选">
+            <button class="filter-button active" data-filter="all" type="button">全部</button>
+            <button class="filter-button" data-filter="Flood" type="button">泛洪</button>
+            <button class="filter-button" data-filter="Replay" type="button">重放</button>
+            <button class="filter-button" data-filter="SensitiveInfo" type="button">敏感</button>
+          </div>
+
+          <div class="incident-list" id="incidentList">
+            <div class="rail-placeholder">正在读取 Incident…</div>
+          </div>
+        </aside>
+
+        <section class="case-dossier" id="caseDossier" aria-live="polite">
+          <div class="empty-case" id="emptyCase">
+            <svg viewBox="0 0 320 180" aria-hidden="true">
+              <path d="M26 130 88 92l54 24 62-68 78 42" class="empty-path" />
+              <circle cx="88" cy="92" r="7" />
+              <circle cx="142" cy="116" r="7" />
+              <circle cx="204" cy="48" r="7" />
+              <rect x="90" y="132" width="142" height="24" rx="3" />
+              <path d="M106 144h110" class="empty-rule" />
+            </svg>
+            <h1>从一份流量证据开始</h1>
+            <p>
+              点击“载入演示并调查”，系统会生成 PCAP、创建 Incident、调用只读工具，
+              并给出带证据引用的调查结论。
+            </p>
+            <button class="button button-primary" id="emptyDemoButton" type="button">
+              载入演示并调查
+            </button>
+          </div>
+
+          <article class="case-content hidden" id="caseContent">
+            <header class="case-header">
+              <div class="case-kicker">
+                <span class="category-badge" id="caseCategory">—</span>
+                <code id="caseId">—</code>
+              </div>
+              <div class="case-title-row">
+                <div>
+                  <h1 id="caseTitle">—</h1>
+                  <p id="caseWindow">—</p>
+                </div>
+                <div class="case-tools">
+                  <label class="select-label" for="investigationSelect">
+                    调查记录
+                    <select id="investigationSelect" aria-label="选择调查记录"></select>
+                  </label>
+                  <button class="button button-secondary" id="investigateButton" type="button">
+                    重新调查
+                  </button>
+                </div>
+              </div>
+
+              <div class="case-facts" id="caseFacts"></div>
+            </header>
+
+            <section class="verdict-section" id="verdictSection">
+              <div class="section-heading">
+                <div>
+                  <span class="section-index">结论</span>
+                  <h2>Agent 研判</h2>
+                </div>
+                <div id="verdictMeta" class="verdict-meta"></div>
+              </div>
+              <div id="verdictBody"></div>
+            </section>
+
+            <section class="dossier-section">
+              <div class="section-heading">
+                <div>
+                  <span class="section-index">时序</span>
+                  <h2>事件时间线</h2>
+                </div>
+                <span class="section-caption" id="timelineCaption"></span>
+              </div>
+              <div class="timeline" id="eventTimeline"></div>
+            </section>
+
+            <section class="dossier-section graph-section">
+              <div class="section-heading">
+                <div>
+                  <span class="section-index">关联</span>
+                  <h2>Incident 证据图</h2>
+                </div>
+                <span class="section-caption" id="graphCaption"></span>
+              </div>
+              <div class="graph-wrap" id="graphWrap"></div>
+            </section>
+
+            <section class="dossier-section">
+              <div class="section-heading">
+                <div>
+                  <span class="section-index">证据链</span>
+                  <h2>Claim 与引用</h2>
+                </div>
+                <span class="section-caption">
+                  点击引用可定位右侧证据原文
+                </span>
+              </div>
+              <div class="claim-list" id="claimList"></div>
+            </section>
+          </article>
+        </section>
+
+        <aside class="evidence-panel" aria-label="证据与执行轨迹">
+          <div class="panel-tabs" role="tablist" aria-label="详情视图">
+            <button class="panel-tab active" data-tab="evidence" role="tab" type="button">
+              证据
+            </button>
+            <button class="panel-tab" data-tab="trace" role="tab" type="button">
+              执行轨迹
+            </button>
+            <button class="panel-tab" data-tab="feedback" role="tab" type="button">
+              人工反馈
+            </button>
+          </div>
+
+          <div class="panel-body">
+            <section class="tab-panel active" id="panel-evidence" role="tabpanel">
+              <div class="panel-placeholder">
+                选择一条调查后，这里会显示可追溯的证据编号与内容摘要。
+              </div>
+            </section>
+
+            <section class="tab-panel" id="panel-trace" role="tabpanel">
+              <div class="panel-placeholder">
+                模型调用、工具调用、确定性检查和 Verifier 会按时间排列在这里。
+              </div>
+            </section>
+
+            <section class="tab-panel" id="panel-feedback" role="tabpanel">
+              <form class="feedback-form" id="feedbackForm">
+                <div class="feedback-intro">
+                  <h2>记录人工判断</h2>
+                  <p>反馈会写入数据库，确认后的案件可进入历史案件检索。</p>
+                </div>
+                <fieldset class="feedback-choices">
+                  <legend>研判结果</legend>
+                  <label>
+                    <input type="radio" name="label" value="confirmed" checked />
+                    <span>确认结论</span>
+                  </label>
+                  <label>
+                    <input type="radio" name="label" value="false_positive" />
+                    <span>标记误报</span>
+                  </label>
+                  <label>
+                    <input type="radio" name="label" value="needs_more_review" />
+                    <span>需要补充复核</span>
+                  </label>
+                </fieldset>
+                <label class="field">
+                  <span>分析员</span>
+                  <input id="analystInput" type="text" value="演示分析员" maxlength="128" />
+                </label>
+                <label class="field">
+                  <span>备注</span>
+                  <textarea id="feedbackNote" rows="5" maxlength="4000" placeholder="记录判断依据或需要补充的证据"></textarea>
+                </label>
+                <button class="button button-primary full-button" id="feedbackSubmit" type="submit">
+                  提交反馈
+                </button>
+              </form>
+            </section>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <div class="toast-region" id="toastRegion" aria-live="polite" aria-atomic="true"></div>
+    <script type="module" src="/static/app.js"></script>
+  </body>
+</html>

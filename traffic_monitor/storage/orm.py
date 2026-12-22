@@ -147,6 +147,7 @@ class JobRecord(Base):
     available_at: Mapped[float] = mapped_column(Float, nullable=False)
     lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
     lease_expires_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lease_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     heartbeat_at: Mapped[float | None] = mapped_column(Float, nullable=True)
     last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
     result: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)

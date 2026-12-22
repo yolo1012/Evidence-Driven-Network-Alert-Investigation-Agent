@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from typing import Any
 
 from pydantic import ValidationError
+from sqlalchemy import select
 
 from ..config import Config
 from ..domain.schemas import InvestigationVerdict
@@ -17,14 +19,17 @@ from ..services.incidents import IncidentService
 from ..services.knowledge import KnowledgeService
 from ..services.security import SecurityInspector
 from ..services.trace import TraceWriter
+from ..observability import log_context, record_investigation
 from ..storage.database import Database
 from ..storage.orm import InvestigationRecord
+from ..storage.orm import JobRecord
 from ..storage.serializers import investigation_dict
 from .client import LlmClient
 from .fact_check import DeterministicFactChecker
 from .policy import PolicyGate
 from .prompts import (
     INVESTIGATION_SYSTEM_PROMPT,
+    SINGLE_SHOT_SYSTEM_PROMPT,
     correction_prompt,
     initial_user_prompt,
     repair_user_prompt,
@@ -32,9 +37,11 @@ from .prompts import (
 from .schema import fallback_incident_verdict, parse_json_object, validate_verdict
 from .tools import ToolRegistry
 from .verifier import Verifier
+from ..jobs.queue import LeaseLostError
 
 
 PROMPT_VERSION = "incident-investigator-v2"
+logger = logging.getLogger(__name__)
 
 
 def _merge_usage(total: dict[str, Any], usage: dict[str, Any]) -> None:
@@ -128,7 +135,12 @@ class InvestigationWorkflow:
             )
             raise
 
-    def investigate(self, incident_id: str) -> dict[str, Any] | None:
+    def investigate(
+        self,
+        incident_id: str,
+        *,
+        fencing_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         incident = self.incidents.get(incident_id, include_events=True)
         if incident is None:
             return None
@@ -160,7 +172,14 @@ class InvestigationWorkflow:
         )
         tools.register_incident_baseline()
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": INVESTIGATION_SYSTEM_PROMPT},
+            {
+                "role": "system",
+                "content": (
+                    INVESTIGATION_SYSTEM_PROMPT
+                    if self.config.llm.tools_enabled
+                    else SINGLE_SHOT_SYSTEM_PROMPT
+                ),
+            },
             {"role": "user", "content": initial_user_prompt(incident)},
         ]
         usage: dict[str, Any] = {}
@@ -181,7 +200,8 @@ class InvestigationWorkflow:
                     messages,
                     tools=(
                         tools.definitions
-                        if tool_calls_used < max_tool_calls
+                        if self.config.llm.tools_enabled
+                        and tool_calls_used < max_tool_calls
                         else None
                     ),
                     name=f"investigator_step_{step + 1}",
@@ -195,6 +215,22 @@ class InvestigationWorkflow:
             raw_response = response.content
 
             if response.tool_calls:
+                if not self.config.llm.tools_enabled:
+                    last_error = "当前基线已禁用工具调用，请直接输出最终 JSON"
+                    messages.extend(
+                        [
+                            {
+                                "role": "assistant",
+                                "content": response.content
+                                or "I attempted a disabled tool call.",
+                            },
+                            {
+                                "role": "user",
+                                "content": correction_prompt(last_error),
+                            },
+                        ]
+                    )
+                    continue
                 if response.content.strip():
                     try:
                         early_candidate = parse_json_object(response.content)
@@ -284,7 +320,7 @@ class InvestigationWorkflow:
                     errors = self._validate_refs(candidate, tools)
                 except ValidationError as exc:
                     errors = [str(exc)]
-            if not errors:
+            if not errors and self.config.llm.deterministic_enabled:
                 checked = self.fact_checker.check(
                     candidate,
                     incident_id=incident_id,
@@ -293,6 +329,14 @@ class InvestigationWorkflow:
                 deterministic_checks = checked.checks
                 deterministic_passed = not checked.errors
                 errors = checked.errors
+            elif not errors:
+                deterministic_checks = [
+                    {
+                        "rule": "deterministic_checks",
+                        "passed": True,
+                        "disabled": True,
+                    }
+                ]
             if not errors:
                 verdict = candidate
                 break
@@ -309,13 +353,22 @@ class InvestigationWorkflow:
             verdict = fallback_incident_verdict(
                 incident, last_error or "调查未在步数预算内形成合法结论"
             )
-            checked = self.fact_checker.check(
-                verdict,
-                incident_id=incident_id,
-                investigation_id=investigation_id,
-            )
-            deterministic_checks = checked.checks
-            deterministic_passed = not checked.errors
+            if self.config.llm.deterministic_enabled:
+                checked = self.fact_checker.check(
+                    verdict,
+                    incident_id=incident_id,
+                    investigation_id=investigation_id,
+                )
+                deterministic_checks = checked.checks
+                deterministic_passed = not checked.errors
+            else:
+                deterministic_checks = [
+                    {
+                        "rule": "deterministic_checks",
+                        "passed": True,
+                        "disabled": True,
+                    }
+                ]
 
         outcome = self.verifier.verify(
             incident=incident,
@@ -351,7 +404,7 @@ class InvestigationWorkflow:
                     repaired_errors = self._validate_refs(
                         repaired_value, tools
                     )
-                if not repaired_errors:
+                if not repaired_errors and self.config.llm.deterministic_enabled:
                     repaired_check = self.fact_checker.check(
                         repaired_value,
                         incident_id=incident_id,
@@ -360,6 +413,14 @@ class InvestigationWorkflow:
                     deterministic_checks = repaired_check.checks
                     deterministic_passed = not repaired_check.errors
                     repaired_errors = repaired_check.errors
+                elif not repaired_errors:
+                    deterministic_checks = [
+                        {
+                            "rule": "deterministic_checks",
+                            "passed": True,
+                            "disabled": True,
+                        }
+                    ]
                 if not repaired_errors:
                     verdict = repaired_value
                     raw_response = repaired.content
@@ -378,37 +439,77 @@ class InvestigationWorkflow:
                 verifier_decision = "needs_review"
                 verifier_issues = [f"repair failed: {exc}"]
 
-        verdict, policy_checks = self.policy.apply(
-            verdict,
-            verifier_decision=verifier_decision,
-            fallback=fallback,
-            deterministic_passed=deterministic_passed,
-            security_flags=sorted(tools.security_flags),
-        )
+        if self.config.llm.policy_enabled:
+            verdict, policy_checks = self.policy.apply(
+                verdict,
+                verifier_decision=verifier_decision,
+                fallback=fallback,
+                deterministic_passed=deterministic_passed,
+                security_flags=sorted(tools.security_flags),
+            )
+        else:
+            policy_checks = ["policy:disabled"]
         completed_at = time.time()
+        lease_lost = False
         with self.database.session() as session:
             row = session.get(InvestigationRecord, investigation_id)
             if row is None:
                 return None
-            row.status = "completed"
-            row.verdict = verdict["verdict"]
-            row.threat_type = verdict["threat_type"]
-            row.risk_level = verdict["risk_level"]
-            row.findings = verdict["findings"]
-            row.uncertainties = verdict["uncertainties"]
-            row.evidence_refs = verdict["evidence_refs"]
-            row.recommended_action = verdict["recommended_action"]
-            row.requires_human_approval = verdict["requires_human_approval"]
-            row.fallback = fallback
-            row.verifier_decision = verifier_decision
-            row.verifier_issues = verifier_issues
-            row.policy_checks = policy_checks
-            row.deterministic_checks = deterministic_checks
-            row.security_flags = sorted(tools.security_flags)
-            row.raw_response = raw_response[:32000]
-            row.usage = usage
-            row.error = last_error[:4000]
-            row.completed_at = completed_at
+            lease_valid = True
+            if fencing_context:
+                job_id = fencing_context.get("job_id")
+                worker_id = fencing_context.get("worker_id")
+                lease_version = fencing_context.get("lease_version")
+                if not job_id or not worker_id or lease_version is None:
+                    lease_valid = False
+                else:
+                    valid_job = session.scalar(
+                        select(JobRecord.job_id).where(
+                            JobRecord.job_id == job_id,
+                            JobRecord.status == "running",
+                            JobRecord.lease_owner == worker_id,
+                            JobRecord.lease_version == lease_version,
+                            JobRecord.lease_expires_at > time.time(),
+                        )
+                    )
+                    lease_valid = valid_job is not None
+            if not lease_valid:
+                row.status = "abandoned"
+                row.error = "fencing token rejected: worker lease is stale"
+                row.completed_at = completed_at
+                lease_lost = True
+            else:
+                row.status = "completed"
+                row.verdict = verdict["verdict"]
+                row.threat_type = verdict["threat_type"]
+                row.risk_level = verdict["risk_level"]
+                row.findings = verdict["findings"]
+                row.uncertainties = verdict["uncertainties"]
+                row.evidence_refs = verdict["evidence_refs"]
+                row.recommended_action = verdict["recommended_action"]
+                row.requires_human_approval = verdict["requires_human_approval"]
+                row.fallback = fallback
+                row.verifier_decision = verifier_decision
+                row.verifier_issues = verifier_issues
+                row.policy_checks = policy_checks
+                row.deterministic_checks = deterministic_checks
+                row.security_flags = sorted(tools.security_flags)
+                row.raw_response = raw_response[:32000]
+                row.usage = usage
+                row.error = last_error[:4000]
+                row.completed_at = completed_at
+        if lease_lost:
+            raise LeaseLostError(
+                f"investigation {investigation_id} fencing token rejected"
+            )
+        record_investigation(verdict["verdict"], fallback)
+        with log_context(
+            investigation_id=investigation_id,
+            incident_id=incident_id,
+            verdict=verdict["verdict"],
+            fallback=fallback,
+        ):
+            logger.info("Investigation completed")
         return self.get(investigation_id)
 
     def get(self, investigation_id: str) -> dict[str, Any] | None:

@@ -20,7 +20,12 @@ from .capture.live import list_interfaces
 from .config import PROJECT_ROOT, load_config
 from .container import Application
 from .demo import generate_demo_pcap
-from .evaluation import run_smoke_evaluation
+from .evaluation import (
+    build_dataset,
+    run_benchmark,
+    run_smoke_evaluation,
+)
+from .observability import configure_logging
 from .storage.orm import EventRecord, InvestigationRecord
 from .storage.serializers import (
     event_dict,
@@ -52,10 +57,7 @@ def _force_utf8_streams() -> None:
 
 def _setup_logging(verbose: bool) -> None:
     _force_utf8_streams()
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    configure_logging(verbose)
 
 
 def _print(data) -> None:
@@ -275,6 +277,44 @@ def cmd_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_eval_dataset(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    if args.rebuild:
+        build_dataset(args.dataset_dir)
+    baseline_keys = (
+        [item.strip() for item in args.baselines.split(",") if item.strip()]
+        if args.baselines
+        else None
+    )
+    report = run_benchmark(
+        config,
+        dataset_dir=args.dataset_dir,
+        live_agent=args.live,
+        baseline_keys=baseline_keys,
+        repeats=args.repeats,
+        output_dir=args.output_dir,
+    )
+    _print(
+        {
+            "dataset": report["dataset"],
+            "mode": report["mode"],
+            "detection": report["detection"]["metrics"],
+            "agent": (
+                {
+                    key: item["aggregate"]
+                    for key, item in report["agent"].items()
+                }
+                if report["agent"]
+                else None
+            ),
+            "overall_passed": report["overall_passed"],
+            "report_json": report["report_json"],
+            "report_markdown": report["report_markdown"],
+        }
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="traffic-monitor",
@@ -347,6 +387,26 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--suite")
     evaluate.add_argument("--output-dir")
     evaluate.set_defaults(func=cmd_eval)
+
+    evaluate_dataset = sub.add_parser(
+        "eval-dataset",
+        parents=[common],
+        help="运行 backend-agent-v1 固定数据集与基线消融",
+    )
+    evaluate_dataset.add_argument(
+        "--live", action="store_true", help="运行真实模型的 Agent 基线"
+    )
+    evaluate_dataset.add_argument(
+        "--baselines",
+        help="逗号分隔：A_single_call,B_tool_calling,C_tool_verifier,D_full",
+    )
+    evaluate_dataset.add_argument("--repeats", type=int, default=1)
+    evaluate_dataset.add_argument("--dataset-dir")
+    evaluate_dataset.add_argument("--output-dir")
+    evaluate_dataset.add_argument(
+        "--rebuild", action="store_true", help="重新生成固定 PCAP 数据集"
+    )
+    evaluate_dataset.set_defaults(func=cmd_eval_dataset)
     return parser
 
 

@@ -8,6 +8,8 @@
   },
   "storage": {
     "database": "../data/traffic_agent.db",
+    "database_url": null,
+    "upload_dir": "../data/uploads",
     "alerts_jsonl": "../data/alerts.jsonl"
   },
   "flood": {
@@ -65,7 +67,10 @@
     "max_turns": 5,
     "max_tool_calls": 4,
     "max_tool_result_chars": 1800,
+    "tools_enabled": true,
     "verifier_enabled": true,
+    "deterministic_enabled": true,
+    "policy_enabled": true,
     "trust_env": true,
     "assets": "assets.json",
     "runbook": "runbooks.md"

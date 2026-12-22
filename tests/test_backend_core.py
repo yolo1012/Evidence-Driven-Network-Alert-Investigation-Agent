@@ -22,6 +22,7 @@ from traffic_monitor.container import Application
 from traffic_monitor.demo import generate_demo_pcap
 from traffic_monitor.evaluation import run_smoke_evaluation
 from traffic_monitor.jobs.worker import JobWorker
+from traffic_monitor.jobs.queue import LeaseLostError
 from traffic_monitor.models import Event
 from traffic_monitor.services.evidence import EvidenceService
 from traffic_monitor.services.incidents import IncidentService
@@ -37,7 +38,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 def project_config(database_path: Path):
     config = load_config(PROJECT_ROOT / "config" / "config.json")
+    config.storage.database_url = None
     config.storage.database = str(database_path)
+    config.storage.upload_dir = str(database_path.parent / "uploads")
     return config
 
 
@@ -202,13 +205,28 @@ class IncidentAndQueueTests(unittest.TestCase):
                 claimed = app.jobs.claim("worker-1")
                 assert claimed is not None
                 self.assertEqual(claimed["attempts"], 1)
+                self.assertEqual(claimed["lease_version"], 1)
                 time.sleep(0.03)
                 recovered = app.jobs.claim("worker-2")
                 assert recovered is not None
                 self.assertEqual(recovered["job_id"], first)
                 self.assertEqual(recovered["attempts"], 2)
+                self.assertEqual(recovered["lease_version"], 2)
                 self.assertEqual(recovered["lease_owner"], "worker-2")
-                status = app.jobs.fail(first, "forced failure")
+                self.assertFalse(
+                    app.jobs.complete(
+                        first,
+                        {"stale": True},
+                        worker_id="worker-1",
+                        lease_version=1,
+                    )
+                )
+                status = app.jobs.fail(
+                    first,
+                    "forced failure",
+                    worker_id="worker-2",
+                    lease_version=2,
+                )
                 self.assertEqual(status, "dead_letter")
             finally:
                 app.close()
@@ -391,6 +409,37 @@ class InvestigationWorkflowTests(unittest.TestCase):
         self.assertFalse(result["fallback"])
         self.assertEqual(len(client.calls), 1)
         self.assertEqual(result["verdict"], "suspicious")
+
+    def test_stale_fencing_context_marks_investigation_abandoned(self):
+        incident_id = self.incident["incident_id"]
+        incident = self.app.incidents.get(incident_id, include_events=True)
+        event_id = incident["events"][0]["event_id"]
+        job_id, _ = self.app.jobs.enqueue(
+            "investigate_incident", {"incident_id": incident_id}
+        )
+        first_claim = self.app.jobs.claim("stale-worker")
+        assert first_claim is not None
+        client = _ScriptedClient(
+            [LlmResponse(content=json.dumps(_verdict(incident_id, event_id)))]
+        )
+        workflow = self._workflow(client)
+        with self.assertRaises(LeaseLostError):
+            workflow.investigate(
+                incident_id,
+                fencing_context={
+                    "job_id": job_id,
+                    "worker_id": "stale-worker",
+                    "lease_version": first_claim["lease_version"] - 1,
+                },
+            )
+        with self.app.database.session() as session:
+            rows = session.scalars(
+                select(InvestigationRecord).where(
+                    InvestigationRecord.incident_id == incident_id
+                )
+            ).all()
+        self.assertEqual(rows[-1].status, "abandoned")
+        self.assertIn("fencing token rejected", rows[-1].error)
 
     def test_verifier_repair_loop(self):
         incident_id = self.incident["incident_id"]
@@ -634,6 +683,12 @@ class ApiAndEvaluationTests(unittest.TestCase):
             app = create_app(config_path)
             try:
                 with TestClient(app) as client:
+                    home = client.get("/")
+                    self.assertEqual(home.status_code, 200)
+                    self.assertIn("流量告警调查台", home.text)
+                    script = client.get("/static/app.js")
+                    self.assertEqual(script.status_code, 200)
+                    self.assertIn("refreshAll", script.text)
                     health = client.get("/api/v1/health")
                     self.assertEqual(health.status_code, 200)
                     self.assertEqual(health.json()["status"], "ok")
@@ -653,6 +708,18 @@ class ApiAndEvaluationTests(unittest.TestCase):
                     self.assertEqual(graph.status_code, 200)
                     self.assertTrue(graph.json()["nodes"])
                     self.assertTrue(graph.json()["edges"])
+                    investigations = client.get(
+                        "/api/v1/investigations?limit=10"
+                    )
+                    self.assertEqual(investigations.status_code, 200)
+                    self.assertEqual(
+                        investigations.json()["investigations"], []
+                    )
+                    demo_run = client.post(
+                        "/api/v1/demo/run?concurrency=1"
+                    )
+                    self.assertEqual(demo_run.status_code, 200)
+                    self.assertEqual(demo_run.json()["processed_jobs"], 0)
                     disabled = client.post(
                         f"/api/v1/incidents/{incident_id}/investigate"
                     )

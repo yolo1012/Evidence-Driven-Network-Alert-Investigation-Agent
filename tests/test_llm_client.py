@@ -217,6 +217,24 @@ class ConfigAndSchemaTests(unittest.TestCase):
         self.assertEqual(config.llm.model, "deepseek-flash")
         self.assertEqual(config.llm.max_tokens, 4096)
 
+    def test_database_url_environment_overrides_sqlite_path(self):
+        project_root = Path(__file__).resolve().parents[1]
+        previous = os.environ.get("DATABASE_URL")
+        os.environ["DATABASE_URL"] = (
+            "postgresql://user:pass@127.0.0.1:5432/traffic"
+        )
+        try:
+            config = load_config(project_root / "config" / "config.json")
+        finally:
+            if previous is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = previous
+        self.assertEqual(
+            config.storage.database_url,
+            "postgresql://user:pass@127.0.0.1:5432/traffic",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

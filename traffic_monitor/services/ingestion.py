@@ -37,12 +37,13 @@ class IngestionService:
         job_ids: list[str] = []
         if enqueue and self.config.llm.enabled:
             for incident_id in incident_ids:
-                job_id, _created = self.jobs.enqueue(
+                job_id, created = self.jobs.enqueue(
                     "investigate_incident",
                     {"incident_id": incident_id},
                     idempotency_key=f"investigate:{incident_id}",
                 )
-                job_ids.append(job_id)
+                if created:
+                    job_ids.append(job_id)
         return {
             "events": len(events),
             "incidents": len(incident_ids),

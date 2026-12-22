@@ -289,7 +289,9 @@ def run_smoke_evaluation(
     _generate_icmp_flood(captures["generated:icmp_flood"])
 
     runtime_config = copy.deepcopy(config)
+    runtime_config.storage.database_url = None
     runtime_config.storage.database = str(work_dir / "smoke.db")
+    runtime_config.storage.upload_dir = str(work_dir / "uploads")
     database_file = Path(runtime_config.storage.database)
     for suffix in ("", "-wal", "-shm"):
         target = Path(str(database_file) + suffix)
