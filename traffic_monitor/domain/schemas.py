@@ -24,15 +24,28 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class FindingClaim(StrictModel):
+    text: str = Field(min_length=1, max_length=1000)
+    evidence_refs: list[str] = Field(min_length=1, max_length=10)
+
+
 class InvestigationVerdict(StrictModel):
     verdict: VerdictValue
     threat_type: ThreatValue
     risk_level: RiskValue
     evidence_refs: list[str] = Field(min_length=1, max_length=20)
-    findings: list[str] = Field(min_length=1)
+    findings: list[FindingClaim] = Field(min_length=1)
     uncertainties: list[str] = Field(default_factory=list)
     recommended_action: ActionValue
     requires_human_approval: bool
+
+
+class FindingReview(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    index: int = Field(ge=0)
+    supported: bool
+    issue: str = Field(default="", max_length=1000)
 
 
 class VerifierResult(BaseModel):
@@ -41,6 +54,7 @@ class VerifierResult(BaseModel):
     decision: Literal["pass", "repair", "needs_review"]
     issues: list[str] = Field(default_factory=list)
     unsupported_findings: list[str] = Field(default_factory=list)
+    finding_reviews: list[FindingReview] = Field(default_factory=list)
 
 
 class FeedbackCreate(StrictModel):
@@ -63,6 +77,12 @@ class RelatedEventsQuery(StrictModel):
     ip: str = Field(min_length=3, max_length=64)
     limit: int = Field(default=10, ge=1, le=50)
     window_seconds: int = Field(default=3600, ge=60, le=86400)
+
+
+class IncidentGraphQuery(StrictModel):
+    incident_id: str = Field(min_length=3, max_length=64)
+    max_nodes: int = Field(default=80, ge=5, le=300)
+    max_edges: int = Field(default=160, ge=5, le=600)
 
 
 class RunbookQuery(StrictModel):

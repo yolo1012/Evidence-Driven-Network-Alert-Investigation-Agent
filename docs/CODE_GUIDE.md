@@ -1,7 +1,7 @@
 # 项目代码导读
 
-> 对应版本：`0.3.0`  
-> 适用环境：Conda `NetMonitor`  
+> 对应版本：`0.7.0`
+> 适用环境：Conda `NetMonitor`
 > 阅读目标：理解当前后端的分层、数据流、关键实现、扩展方式与已知边界。
 
 ## 1. 先用一句话理解这个项目
@@ -92,6 +92,7 @@ config/              基础配置、资产、Runbook、敏感词字典
 migrations/          Alembic 迁移
 evals/               Smoke Case 配置
 tests/               单元、API、队列、Workflow 和评测测试
+frontend/            由 FastAPI 同源托管的原生演示页
 ```
 
 建议按下面顺序阅读代码：
@@ -107,6 +108,7 @@ config.py
   -> agent/tools.py
   -> agent/verifier.py + agent/policy.py
   -> storage/orm.py
+  -> frontend/static/app.js
 ```
 
 这条路线对应一条真实请求的主链路，比从检测器细节开始更容易建立整体认知。
@@ -132,6 +134,7 @@ config.py
 - Job 租约、轮询和最大重试次数。
 - Agent 最大步数、工具结果长度、Verifier 开关。
 - FastAPI 监听地址和上传大小。
+- 数据库可通过 `DATABASE_URL` 切换 PostgreSQL，未设置时使用 SQLite 文件。
 
 ### 4.2 模型供应商参数
 
@@ -253,7 +256,8 @@ erDiagram
 `jobs`
 
 - 持久化任务表。
-- 保存任务类型、payload、幂等键、租约归属、过期时间、重试次数、结果和错误。
+- 保存任务类型、payload、幂等键、租约归属、过期时间、单调 `lease_version`、
+  重试次数、结果和错误。
 
 `evidence_items`
 
@@ -425,12 +429,15 @@ manual-investigate:{incident_id}:{当前分钟}
 `claim(worker_id)` 会：
 
 1. 找回已经过期但仍处于 `running` 的任务，改成 `retrying`。
-2. 选择 `queued` 或 `retrying` 且 `available_at <= now` 的任务。
-3. 按 priority、available_at 排序。
-4. 把任务设为 `running`，增加 attempts。
-5. 写入 lease_owner 和 lease_expires_at。
+2. PostgreSQL 使用 `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` 锁定一条待处理任务；
+   SQLite 使用单条 `UPDATE ... RETURNING`。
+3. 增加 attempts 和 `lease_version`，写入 lease_owner、lease_expires_at 和 heartbeat_at。
+4. 正常完成、失败和心跳都会校验 lease_owner + lease_version + 租约是否仍未过期。
 
 Worker 执行 Handler 时会启动后台心跳线程，周期性延长租约。
+`worker --concurrency N` 使用线程池并发领取多个 Job，每个执行线程拥有独立 worker_id。
+`lease_version` 充当 Fencing Token：旧 Worker 在租约过期后恢复，其写入会被拒绝，
+Investigation 会标记为 `abandoned`。
 
 任务失败时：
 
@@ -482,7 +489,7 @@ sequenceDiagram
     W->>F: investigate(incident_id)
     F->>E: 注册 Incident / Event 基线证据
     F->>M: system + incident summary + tools
-    loop 最多 max_steps 次模型调用
+    loop 最多 max_turns 次模型调用、max_tool_calls 次工具调用
         M-->>F: tool_calls 或最终 JSON
         alt tool_calls
             F->>T: 校验并执行只读工具
@@ -506,7 +513,8 @@ sequenceDiagram
 
 ### 10.2 初始上下文
 
-系统不会一开始就把所有数据库内容塞给模型。初始 User Prompt 只包含 Incident 摘要：
+系统不会一开始就把所有数据库内容塞给模型。初始 User Prompt 包含 Incident 摘要
+和最多 20 条 Event 的关键统计与 ref：
 
 - Incident ID
 - title
@@ -514,17 +522,17 @@ sequenceDiagram
 - Event 数量
 - 包数
 - 严重度
-- 目的 IP
-- 协议
+- 目的 IP 和协议
+- 每条 Event 的 ref、源/目的端点、包数、pps 和严重度
 
-更详细的信息由模型调用工具获取。
+历史、资产、详细流特征、证据图、Runbook 和案件信息仍由模型调用工具获取。
 
 ### 10.3 工具预算与重复调用
 
-当前 `max_steps` 同时约束：
+当前拆分为两个参数：
 
-- 最大模型轮数。
-- 最大工具调用次数。
+- `max_turns`：最大模型轮数，默认 5。
+- `max_tool_calls`：最大工具调用次数，默认 4。
 
 工作流用：
 
@@ -561,12 +569,13 @@ asset:10.0.0.10
 flow:EVT-...
 kb:runbook:ab12cd34
 case:INV-...
+graph:INC-...
 ```
 
 EvidenceService 把内容序列化成文本并计算 SHA-256。它不执行命令，也不修改 Event 或
 Incident。
 
-### 10.5 七个只读工具
+### 10.5 八个只读工具
 
 | 工具 | 用途 | 证据类型 |
 |---|---|---|
@@ -575,6 +584,7 @@ Incident。
 | `search_related_events` | 按 IP 和时间范围找历史 Event | `history:` |
 | `get_asset` | 查询资产角色、负责人和重要度 | `asset:` |
 | `get_flow_features` | 查询某个 Event 的流统计和检测特征 | `flow:` |
+| `get_incident_graph` | 获取有界 Incident Evidence Graph | `graph:` |
 | `search_runbooks` | 检索研判手册章节 | `kb:runbook:` |
 | `search_similar_cases` | 检索人工确认案件 | `case:` |
 
@@ -583,22 +593,39 @@ Incident。
 
 ### 10.6 最终输出校验
 
-最终回答必须通过两层检查：
+最终回答必须通过三层检查：
 
-1. JSON 结构：
+1. JSON 与 Claim 结构：
 
 ```python
 InvestigationVerdict.model_validate(candidate)
 ```
 
+每条 `findings` 现在是：
+
+```json
+{"text": "具体结论", "evidence_refs": ["event:EVT-..."]}
+```
+
 `InvestigationVerdict` 使用 Pydantic，字段和枚举值都在
 `traffic_monitor/domain/schemas.py` 中定义。
 
-2. 证据引用：
+2. Evidence ref 校验：
 
 ```text
 每个 evidence_ref 必须已经注册，或存在于 evidence_items
 ```
+
+3. 确定性事实校验：
+
+`DeterministicFactChecker` 在调用 LLM Verifier 前检查：
+
+- Claim 至少有一个有效证据。
+- Claim 中 IP、端口、包数、pps、bps、字节数等直接事实能在所引证据中找到。
+- 历史统计声明必须引用 `history:` 或 `case:`。
+- 引用 `known=false` 资产时不能编造名称、负责人或业务属性。
+
+校验结果保存到 `deterministic_checks` 并写入 `deterministic_check` Trace。
 
 非法输出不会直接入库，而是把错误反馈给模型，在剩余步数中修正。
 
@@ -720,6 +747,8 @@ Policy Gate 是普通 Python 代码，不调用模型。
    - action 改为 `manual_review`
    - 要求人工批准
 4. `malicious` 或 `suspicious` 永远要求人工批准。
+5. 发现 Prompt Injection 信号时强制人工批准；若模型尝试将结论设为 `benign`，
+   会改为 `needs_review` 和 `collect_more_evidence`。
 
 Policy 不会执行任何网络操作，只修改和检查最终建议对象。
 
@@ -779,12 +808,20 @@ AppDep = Annotated[Application, Depends(_application)]
 | 接口 | 作用 | 是否直接调用模型 |
 |---|---|---|
 | `GET /health` | 服务、模型和统计状态 | 否 |
+| `GET /health/live` | 进程存活检查 | 否 |
+| `GET /health/ready` | 数据库就绪检查 | 否 |
+| `GET /metrics` | Prometheus 指标 | 否 |
 | `POST /ingest/pcap` | 上传、检测、聚合、入队 | 否 |
 | `POST /demo/ingest` | 生成并导入演示 PCAP | 否 |
+| `POST /demo/run` | 生成演示数据并同步消费本次调查 Job | 是 |
+| `GET /` | 打开调查台演示页 | 否 |
 | `GET /jobs/{id}` | 查询任务状态 | 否 |
 | `GET /incidents` | 查询 Incident | 否 |
+| `GET /incidents/{id}/graph` | 查询 Evidence Graph | 否 |
 | `POST /incidents/{id}/investigate` | 手工创建调查 Job | 否 |
 | `GET /investigations/{id}` | 查询调查结果 | 否 |
+| `GET /investigations` | 按 Incident 查询调查列表 | 否 |
+| `GET /investigations/{id}/evidence` | 查询该调查注册的证据 | 否 |
 | `GET /investigations/{id}/trace` | 查询执行轨迹 | 否 |
 | `POST /investigations/{id}/feedback` | 保存人工反馈 | 否 |
 
@@ -820,7 +857,7 @@ Worker；这不会改变 Job 仍然写入数据库的事实。
 Incident 聚合和入队。它适合演示和本地验证；高频长时间运行时应进一步改为流式批处理和
 更积极的队列刷新。
 
-## 17. Smoke Eval 如何实现
+## 17. Smoke Eval 与固定数据集评测
 
 核心文件：
 
@@ -874,6 +911,36 @@ flowchart TD
 
 评测使用临时数据库，不会污染 `data/traffic_agent.db`。
 
+### 17.1 backend-agent-v1 固定数据集
+
+核心文件：
+
+- `traffic_monitor/evaluation/dataset.py`
+- `traffic_monitor/evaluation/benchmark.py`
+- `evals/backend-agent-v1/manifest.json`
+- `evals/backend-agent-v1/labels.json`
+
+数据集包含 20 个固定时间戳 PCAP、22 个 Gold Event 和 5 个 Agent Gold Case。所有
+PCAP 和标签哈希记录在 Manifest 中；同一生成代码重复构建必须得到相同 dataset_sha256。
+
+固定评估分为两部分：
+
+1. 检测：事件级 Precision / Recall / F1、FP、每小时误报、首次告警延迟、吞吐、峰值内存。
+2. Agent：A 单次调用、B Tool Calling、C Tool Calling + Verifier、D 完整后端约束。
+
+基线开关来自：
+
+```text
+tools_enabled
+verifier_enabled
+deterministic_enabled
+policy_enabled
+```
+
+每组基线重复多次，聚合 Case 通过率、结论/动作/不确定性/人工审批/所需证据、
+Fallback、Repair、平均模型/工具调用、Token 和延迟 P50/P95。报告同时记录 Dataset Hash、
+Config Hash 和 Git Commit。
+
 ## 18. 测试体系如何组织
 
 测试分为：
@@ -909,6 +976,13 @@ flowchart TD
 - JSON 提取。
 - `.env` 优先级。
 
+### `tests/test_reliability.py` 与 `tests/test_postgres_integration.py`
+
+- Worker 重试、死信和模型 429/5xx 重试。
+- JSON 日志上下文、Prometheus 指标和健康检查。
+- PostgreSQL `SKIP LOCKED` 并发领取。
+- `lease_version` Fencing Token 与旧 Worker 拒绝。
+
 所有单元测试都不请求真实模型。`eval --live` 是唯一消耗真实 API 的入口。
 
 ## 19. Trace、反馈与可观察性
@@ -934,6 +1008,20 @@ payload.ok
 ```
 
 Trace 目前保存在 `traces` 表，没有依赖 OpenTelemetry 或外部日志系统。
+
+运行日志使用 JSON Formatter，自动附带：
+
+```text
+request_id
+worker_id
+job_id
+incident_id
+investigation_id
+lease_version
+```
+
+Prometheus 指标覆盖 HTTP 请求、Job 状态与耗时、模型调用与 Token、工具调用、
+Investigation 和队列深度。`/metrics` 会查询 `jobs` 表更新队列深度指标。
 
 人工反馈写入 `feedback`：
 
@@ -989,6 +1077,8 @@ Trace 目前保存在 `traces` 表，没有依赖 OpenTelemetry 或外部日志�
 当前已有：
 
 - SQLite 持久化队列与租约。
+- PostgreSQL `FOR UPDATE SKIP LOCKED` 与 Fencing Token。
+- JSON 日志、请求 ID、Prometheus 指标和健康检查。
 - 原生 Tool Calling。
 - 独立 Verifier 与 Policy。
 - Trace 和人工反馈。
@@ -1001,12 +1091,12 @@ Trace 目前保存在 `traces` 表，没有依赖 OpenTelemetry 或外部日志�
 - Dense Embedding、Rerank、Milvus。
 - BM25 与 Dense 的混合召回。
 - 完整固定评测门禁与 RAGAS。
-- PostgreSQL、Redis、Kafka 或生产多实例调度。
+- Redis、Kafka、Kubernetes 或外部任务调度系统。
 - 自动封禁、隔离和网络设备控制。
 - 登录鉴权和多租户权限。
 
-SQLite 版本支持本地多 Worker 演示，但真正高并发多进程部署时应切换到 PostgreSQL
-`FOR UPDATE SKIP LOCKED` 或成熟任务系统，避免多个 Worker 同时争抢同一行。
+SQLite 适合本地单机运行；多进程、多实例部署可以通过 `DATABASE_URL` 切换到
+PostgreSQL，使用 `FOR UPDATE SKIP LOCKED` 和 `lease_version` 隔离并发任务与旧 Worker。
 
 ## 22. 常见扩展应该改哪里
 

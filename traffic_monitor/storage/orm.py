@@ -64,6 +64,9 @@ class IncidentRecord(Base):
     src_ips: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     dst_ips: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     protocols: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    correlation_reasons: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
     event_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     packet_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     byte_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -144,6 +147,7 @@ class JobRecord(Base):
     available_at: Mapped[float] = mapped_column(Float, nullable=False)
     lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
     lease_expires_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lease_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     heartbeat_at: Mapped[float | None] = mapped_column(Float, nullable=True)
     last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
     result: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
@@ -184,6 +188,12 @@ class InvestigationRecord(Base):
         JSON, nullable=False, default=list
     )
     policy_checks: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    deterministic_checks: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    security_flags: Mapped[list[str]] = mapped_column(
         JSON, nullable=False, default=list
     )
     raw_response: Mapped[str] = mapped_column(Text, nullable=False, default="")

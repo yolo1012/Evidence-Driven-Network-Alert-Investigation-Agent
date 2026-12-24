@@ -27,6 +27,8 @@ class CaptureConfig:
 @dataclass
 class StorageConfig:
     database: str = "../data/traffic.db"
+    database_url: str | None = None
+    upload_dir: str = "../data/uploads"
     alerts_jsonl: str | None = "../data/alerts.jsonl"
 
 
@@ -79,9 +81,10 @@ class IncidentConfig:
 
 @dataclass
 class QueueConfig:
-    lease_seconds: float = 300.0
+    lease_seconds: float = 60.0
     poll_seconds: float = 0.5
     max_attempts: int = 3
+    concurrency: int = 1
 
 
 @dataclass
@@ -105,9 +108,13 @@ class LlmConfig:
     # Provider-specific JSON fields, e.g. {"thinking": {"type": "disabled"}}.
     extra_body: dict[str, Any] = field(default_factory=dict)
     max_history_events: int = 5
-    max_steps: int = 6
+    max_turns: int = 5
+    max_tool_calls: int = 4
     max_tool_result_chars: int = 1800
+    tools_enabled: bool = True
     verifier_enabled: bool = True
+    deterministic_enabled: bool = True
+    policy_enabled: bool = True
     trust_env: bool = True
     assets: str | None = "assets.json"
     runbook: str | None = "runbooks.md"
@@ -205,7 +212,17 @@ def load_config(path: str | Path) -> Config:
     )
 
     config.capture.pcap = _resolve(config.capture.pcap, base)
-    config.storage.database = _resolve(config.storage.database, base) or config.storage.database
+    if os.getenv("DATABASE_URL"):
+        config.storage.database_url = os.environ["DATABASE_URL"]
+    if config.storage.database_url:
+        config.storage.database_url = config.storage.database_url.strip()
+    else:
+        config.storage.database = (
+            _resolve(config.storage.database, base) or config.storage.database
+        )
+    config.storage.upload_dir = (
+        _resolve(config.storage.upload_dir, base) or config.storage.upload_dir
+    )
     config.storage.alerts_jsonl = _resolve(config.storage.alerts_jsonl, base)
     config.sensitive.dictionary = _resolve(config.sensitive.dictionary, base)
     config.llm.assets = _resolve(config.llm.assets, base)

@@ -20,8 +20,16 @@ app_config_path = Path(
     os.getenv("TRAFFIC_MONITOR_CONFIG", PROJECT_ROOT / "config" / "config.json")
 )
 app_config = load_config(app_config_path)
-database_path = Path(app_config.storage.database).resolve()
-config.set_main_option("sqlalchemy.url", f"sqlite:///{database_path.as_posix()}")
+if app_config.storage.database_url:
+    database_url = app_config.storage.database_url
+    if database_url.startswith("postgresql://"):
+        database_url = "postgresql+psycopg://" + database_url.split(
+            "://", 1
+        )[1]
+else:
+    database_path = Path(app_config.storage.database).resolve()
+    database_url = f"sqlite:///{database_path.as_posix()}"
+config.set_main_option("sqlalchemy.url", database_url)
 target_metadata = Base.metadata
 
 

@@ -52,20 +52,45 @@ class IncidentService:
                         IncidentEventRecord.event
                     )
                 )
-                .where(IncidentRecord.primary_category == event.category)
                 .order_by(IncidentRecord.end_time.desc())
-                .limit(100)
+                .limit(200)
             ).all()
-            incident = next(
-                (
-                    item
-                    for item in candidates
-                    if event.dst_ip in item.dst_ips
-                    and event.start_time <= item.end_time + window
+            incident = None
+            match_reasons: list[str] = []
+            for item in candidates:
+                if not (
+                    event.start_time <= item.end_time + window
                     and event.end_time >= item.start_time - window
-                ),
-                None,
-            )
+                ):
+                    continue
+                reasons: list[str] = []
+                score = 0
+                same_five_tuple = any(
+                    link.event.src_ip == event.src_ip
+                    and link.event.src_port == event.src_port
+                    and link.event.dst_ip == event.dst_ip
+                    and link.event.dst_port == event.dst_port
+                    and link.event.protocol == event.protocol
+                    for link in item.events
+                )
+                if same_five_tuple:
+                    score += 5
+                    reasons.append("same_five_tuple")
+                if event.dst_ip in item.dst_ips and item.primary_category == event.category:
+                    score += 4
+                    reasons.append("same_category_and_destination")
+                if event.src_ip in item.src_ips and event.dst_ip in item.dst_ips:
+                    score += 3
+                    reasons.append("same_source_and_destination")
+                if score < 3:
+                    continue
+                gap = max(
+                    0, max(item.start_time - event.end_time, event.start_time - item.end_time)
+                )
+                reasons.append(f"time_gap_seconds:{gap}")
+                incident = item
+                match_reasons = reasons
+                break
             now = time.time()
             if incident is None:
                 correlation_key = (
@@ -81,6 +106,7 @@ class IncidentService:
                     src_ips=[],
                     dst_ips=[],
                     protocols=[],
+                    correlation_reasons=["created_new_incident"],
                     event_count=0,
                     packet_count=0,
                     byte_count=0,
@@ -93,6 +119,10 @@ class IncidentService:
                 )
                 session.add(incident)
                 session.flush()
+            else:
+                incident.correlation_reasons = sorted(
+                    set([*incident.correlation_reasons, *match_reasons])
+                )
 
             existing = session.scalar(
                 select(IncidentEventRecord).where(

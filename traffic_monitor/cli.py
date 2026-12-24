@@ -20,7 +20,12 @@ from .capture.live import list_interfaces
 from .config import PROJECT_ROOT, load_config
 from .container import Application
 from .demo import generate_demo_pcap
-from .evaluation import run_smoke_evaluation
+from .evaluation import (
+    build_dataset,
+    run_benchmark,
+    run_smoke_evaluation,
+)
+from .observability import configure_logging
 from .storage.orm import EventRecord, InvestigationRecord
 from .storage.serializers import (
     event_dict,
@@ -52,10 +57,7 @@ def _force_utf8_streams() -> None:
 
 def _setup_logging(verbose: bool) -> None:
     _force_utf8_streams()
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    configure_logging(verbose)
 
 
 def _print(data) -> None:
@@ -105,13 +107,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             worker_results = []
             worker = application.build_worker()
             total_jobs = result["jobs"]
-            for index in range(total_jobs):
-                print(f"[worker] {index + 1}/{total_jobs}")
-                outcome = worker.run_once()
-                if outcome is not None:
-                    worker_results.append(outcome)
-                if outcome is not None and outcome["status"] != "succeeded":
-                    break
+            print(
+                f"[worker] processing {total_jobs} jobs "
+                f"with concurrency={args.concurrency}"
+            )
+            processed = worker.run_forever(
+                max_jobs=total_jobs, concurrency=args.concurrency
+            )
+            worker_results = [{"processed": processed}]
         _print(
             {
                 "ingestion": result,
@@ -146,7 +149,9 @@ def cmd_worker(args: argparse.Namespace) -> int:
             outcome = worker.run_once()
             _print({"processed": 1 if outcome else 0, "outcome": outcome})
             return 0
-        processed = worker.run_forever(max_jobs=args.max_jobs)
+        processed = worker.run_forever(
+            max_jobs=args.max_jobs, concurrency=args.concurrency
+        )
         _print({"processed": processed})
         return 0
     finally:
@@ -272,6 +277,44 @@ def cmd_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_eval_dataset(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    if args.rebuild:
+        build_dataset(args.dataset_dir)
+    baseline_keys = (
+        [item.strip() for item in args.baselines.split(",") if item.strip()]
+        if args.baselines
+        else None
+    )
+    report = run_benchmark(
+        config,
+        dataset_dir=args.dataset_dir,
+        live_agent=args.live,
+        baseline_keys=baseline_keys,
+        repeats=args.repeats,
+        output_dir=args.output_dir,
+    )
+    _print(
+        {
+            "dataset": report["dataset"],
+            "mode": report["mode"],
+            "detection": report["detection"]["metrics"],
+            "agent": (
+                {
+                    key: item["aggregate"]
+                    for key, item in report["agent"].items()
+                }
+                if report["agent"]
+                else None
+            ),
+            "overall_passed": report["overall_passed"],
+            "report_json": report["report_json"],
+            "report_markdown": report["report_markdown"],
+        }
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="traffic-monitor",
@@ -286,6 +329,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-packets", type=int, help="实时模式最多处理报文数")
     run.add_argument("--no-llm", action="store_true", help="只检测，不创建调查任务")
     run.add_argument("--no-worker", action="store_true", help="只入队，不运行本地 Worker")
+    run.add_argument("--concurrency", type=int, default=2, help="内联 Worker 并发数")
     run.set_defaults(func=cmd_run)
 
     demo = sub.add_parser("demo", help="生成合成 PCAP")
@@ -300,6 +344,7 @@ def build_parser() -> argparse.ArgumentParser:
     worker = sub.add_parser("worker", parents=[common], help="运行持久化任务 Worker")
     worker.add_argument("--once", action="store_true")
     worker.add_argument("--max-jobs", type=int)
+    worker.add_argument("--concurrency", type=int, default=1)
     worker.set_defaults(func=cmd_worker)
 
     analyze = sub.add_parser("analyze", parents=[common], help="执行调查任务")
@@ -342,6 +387,26 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--suite")
     evaluate.add_argument("--output-dir")
     evaluate.set_defaults(func=cmd_eval)
+
+    evaluate_dataset = sub.add_parser(
+        "eval-dataset",
+        parents=[common],
+        help="运行 backend-agent-v1 固定数据集与基线消融",
+    )
+    evaluate_dataset.add_argument(
+        "--live", action="store_true", help="运行真实模型的 Agent 基线"
+    )
+    evaluate_dataset.add_argument(
+        "--baselines",
+        help="逗号分隔：A_single_call,B_tool_calling,C_tool_verifier,D_full",
+    )
+    evaluate_dataset.add_argument("--repeats", type=int, default=1)
+    evaluate_dataset.add_argument("--dataset-dir")
+    evaluate_dataset.add_argument("--output-dir")
+    evaluate_dataset.add_argument(
+        "--rebuild", action="store_true", help="重新生成固定 PCAP 数据集"
+    )
+    evaluate_dataset.set_defaults(func=cmd_eval_dataset)
     return parser
 
 

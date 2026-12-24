@@ -12,14 +12,22 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import selectinload
 
 from ..config import Config
-from ..domain.schemas import RelatedEventsQuery, RunbookQuery, SimilarCaseQuery
+from ..domain.schemas import (
+    IncidentGraphQuery,
+    RelatedEventsQuery,
+    RunbookQuery,
+    SimilarCaseQuery,
+)
 from ..services.evidence import EvidenceService
+from ..services.evidence_graph import EvidenceGraphService
 from ..services.incidents import IncidentService
 from ..services.knowledge import KnowledgeService
+from ..services.security import SecurityInspector
 from ..services.trace import TraceWriter
 from ..storage.database import Database
 from ..storage.orm import EventRecord, IncidentEventRecord
 from ..storage.serializers import event_dict, incident_dict
+from ..observability import record_tool_call
 
 
 class _Args(BaseModel):
@@ -44,6 +52,7 @@ TOOL_SCHEMAS = {
     "search_related_events": RelatedEventsQuery,
     "get_asset": AssetArgs,
     "get_flow_features": EventArgs,
+    "get_incident_graph": IncidentGraphQuery,
     "search_runbooks": RunbookQuery,
     "search_similar_cases": SimilarCaseQuery,
 }
@@ -87,6 +96,11 @@ TOOL_DEFINITIONS = [
         EventArgs,
     ),
     _definition(
+        "get_incident_graph",
+        "获取当前 Incident 的有界证据图，包含 Event、IP、协议、攻击类型和历史关联。",
+        IncidentGraphQuery,
+    ),
+    _definition(
         "search_runbooks",
         "从研判手册中检索与当前攻击类型或问题相关的章节。",
         RunbookQuery,
@@ -107,6 +121,8 @@ class ToolRegistry:
         incidents: IncidentService,
         evidence: EvidenceService,
         knowledge: KnowledgeService,
+        graph: EvidenceGraphService,
+        security: SecurityInspector,
         trace: TraceWriter,
         *,
         incident_id: str,
@@ -117,11 +133,14 @@ class ToolRegistry:
         self.incidents = incidents
         self.evidence = evidence
         self.knowledge = knowledge
+        self.graph = graph
+        self.security = security
         self.trace = trace
         self.incident_id = incident_id
         self.investigation_id = investigation_id
         self.assets = self._load_assets(config.llm.assets)
         self.registered_refs: set[str] = set()
+        self.security_flags: set[str] = set()
 
     @staticmethod
     def _load_assets(path: str | None) -> dict[str, Any]:
@@ -156,6 +175,10 @@ class ToolRegistry:
                 raise ValueError(f"unknown tool: {name}")
             args = model.model_validate(arguments)
             result = getattr(self, f"_tool_{name}")(**args.model_dump())
+            warnings = self.security.inspect(result)
+            if warnings:
+                self.security_flags.update(warnings)
+                result["security_warnings"] = warnings
             self.trace.write(
                 kind="tool_call",
                 name=name,
@@ -164,6 +187,7 @@ class ToolRegistry:
                 duration_ms=round((time.time() - started) * 1000, 3),
                 payload={"arguments": arguments, "ok": True},
             )
+            record_tool_call(name, "ok", time.time() - started)
             return result
         except (ValidationError, ValueError, TypeError) as exc:
             self.trace.write(
@@ -175,6 +199,7 @@ class ToolRegistry:
                 duration_ms=round((time.time() - started) * 1000, 3),
                 payload={"arguments": arguments, "ok": False, "error": str(exc)},
             )
+            record_tool_call(name, "error", time.time() - started)
             return {"ok": False, "error": str(exc)}
 
     def _tool_get_incident(self, incident_id: str) -> dict[str, Any]:
@@ -208,6 +233,8 @@ class ToolRegistry:
         for item in incident.get("events", []):
             event = {key: value for key, value in item.items() if key not in {"position", "role"}}
             ref = f"event:{event['event_id']}"
+            warnings = self.security.inspect(event)
+            self.security_flags.update(warnings)
             self._register(
                 ref=ref,
                 incident_id=self.incident_id,
@@ -215,6 +242,11 @@ class ToolRegistry:
                 source_id=event["event_id"],
                 title=f"{event['category']}/{event['sub_type']} {event['src_ip']}->{event['dst_ip']}",
                 content=event,
+                trust_level=(
+                    "authoritative_with_untrusted_fields"
+                    if warnings
+                    else "authoritative"
+                ),
             )
             refs.append(ref)
             events.append({"ref": ref, **event})
@@ -242,6 +274,8 @@ class ToolRegistry:
         for row in rows:
             value = event_dict(row)
             ref = f"history:{row.event_id}"
+            warnings = self.security.inspect(value)
+            self.security_flags.update(warnings)
             self._register(
                 ref=ref,
                 incident_id=self.incident_id,
@@ -249,6 +283,11 @@ class ToolRegistry:
                 source_id=row.event_id,
                 title=f"related event {row.category}/{row.sub_type}",
                 content=value,
+                trust_level=(
+                    "authoritative_with_untrusted_fields"
+                    if warnings
+                    else "authoritative"
+                ),
             )
             refs.append(ref)
             events.append({"ref": ref, **value})
@@ -272,6 +311,37 @@ class ToolRegistry:
             trust_level="authoritative",
         )
         return {"ok": True, "asset": value, "refs": [ref]}
+
+    def _tool_get_incident_graph(
+        self,
+        incident_id: str,
+        max_nodes: int = 80,
+        max_edges: int = 160,
+    ) -> dict[str, Any]:
+        if incident_id != self.incident_id:
+            return {"ok": False, "error": "tool is scoped to the current incident"}
+        graph = self.graph.build(
+            self.incident_id,
+            max_nodes=max_nodes,
+            max_edges=max_edges,
+        )
+        if graph is None:
+            return {"ok": False, "error": "incident not found"}
+        warnings = self.security.inspect(graph)
+        if warnings:
+            self.security_flags.update(warnings)
+            graph["security_warnings"] = warnings
+        ref = f"graph:{self.incident_id}"
+        self._register(
+            ref=ref,
+            incident_id=self.incident_id,
+            kind="incident_graph",
+            source_id=self.incident_id,
+            title=f"evidence graph {self.incident_id}",
+            content=graph,
+            trust_level="authoritative",
+        )
+        return {"ok": True, "graph": graph, "refs": [ref]}
 
     def _tool_get_flow_features(self, event_id: str) -> dict[str, Any]:
         with self.database.session() as session:
@@ -330,6 +400,10 @@ class ToolRegistry:
         incident = self.incidents.get(self.incident_id, include_events=True)
         if incident is None:
             return
+        incident_warnings = self.security.inspect(
+            {key: value for key, value in incident.items() if key != "events"}
+        )
+        self.security_flags.update(incident_warnings)
         self._register(
             ref=f"incident:{self.incident_id}",
             incident_id=self.incident_id,
@@ -341,17 +415,30 @@ class ToolRegistry:
                 for key, value in incident.items()
                 if key != "events"
             },
+            trust_level=(
+                "authoritative_with_untrusted_fields"
+                if incident_warnings
+                else "authoritative"
+            ),
         )
         for event in incident.get("events", []):
+            event_content = {
+                key: value
+                for key, value in event.items()
+                if key not in {"position", "role"}
+            }
+            warnings = self.security.inspect(event_content)
+            self.security_flags.update(warnings)
             self._register(
                 ref=f"event:{event['event_id']}",
                 incident_id=self.incident_id,
                 kind="event",
                 source_id=event["event_id"],
                 title=f"{event['category']}/{event['sub_type']}",
-                content={
-                    key: value
-                    for key, value in event.items()
-                    if key not in {"position", "role"}
-                },
+                content=event_content,
+                trust_level=(
+                    "authoritative_with_untrusted_fields"
+                    if warnings
+                    else "authoritative"
+                ),
             )

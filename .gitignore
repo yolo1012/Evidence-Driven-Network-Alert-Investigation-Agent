@@ -11,3 +11,4 @@ data/*.pcap
 data/*.pcapng
 data/eval/
 data/uploads/
+data/ui-*.png

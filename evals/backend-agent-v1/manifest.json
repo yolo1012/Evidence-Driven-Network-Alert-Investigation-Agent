@@ -1,0 +1,118 @@
+{
+  "name": "backend-agent-v1",
+  "version": "1.0.0",
+  "base_timestamp": 1850000000.0,
+  "dataset_sha256": "a8aa8ac274596a152ed75d61e4d30bfa6ca078313ec4941ffe0aaaf193ba06b7",
+  "scenario_count": 20,
+  "agent_case_count": 5,
+  "files": {
+    "pcaps/01-benign-normal-10m.pcap": {
+      "sha256": "5cb3031014e54e5b1684333159ef85bdd89a72430a586eab80cafb0467f75268",
+      "size": 89424,
+      "packets": 900
+    },
+    "pcaps/02-normal-business-burst.pcap": {
+      "sha256": "61d6c981e2c6ee4c50263f546c564c25bf275a838594fc7b9f7e6886744ccbd1",
+      "size": 22924,
+      "packets": 260
+    },
+    "pcaps/03-syn-flood.pcap": {
+      "sha256": "99193ecbac10784d56ddcea2d6130dee0f307b20ba4ac62cec5de3dc97c786e4",
+      "size": 16824,
+      "packets": 240
+    },
+    "pcaps/04-udp-flood.pcap": {
+      "sha256": "ccf8f32951638a5469fd7b3d4d41b84cb862edaea34c040c2ce551b513d2d791",
+      "size": 108024,
+      "packets": 1200
+    },
+    "pcaps/05-icmp-flood.pcap": {
+      "sha256": "19fb7e3efb90b461cb4dfaa780be038d74d1077594863ecad794e458f3f823e6",
+      "size": 17704,
+      "packets": 260
+    },
+    "pcaps/06-syn-below-threshold.pcap": {
+      "sha256": "ee744b1f85cbb5d8f6faf2f486fa6651fddfeae55291fed3d0f337d851108da2",
+      "size": 6324,
+      "packets": 90
+    },
+    "pcaps/07-tcp-seq-replay.pcap": {
+      "sha256": "da6b4f80d994593b39341c7aec91ded08230f7fc1ae0f3c63c95444a9ae1fd30",
+      "size": 194,
+      "packets": 2
+    },
+    "pcaps/08-tcp-retransmit-normal.pcap": {
+      "sha256": "c82e4a7e8f995898a922d5c8a8fc230a4140545760234478e929b8e77b025d20",
+      "size": 368,
+      "packets": 4
+    },
+    "pcaps/09-tcp-duplicate-payload.pcap": {
+      "sha256": "ac47c1613a91c49634e866e898d036e1f5b4e88d7cbe8f87616e93d3462d9baa",
+      "size": 532,
+      "packets": 4
+    },
+    "pcaps/10-udp-duplicate-payload.pcap": {
+      "sha256": "2e65669c1c9023b0e224dfe06de89b41521db92d41cd587ed83ee7e8df79b17e",
+      "size": 328,
+      "packets": 4
+    },
+    "pcaps/11-tcp-timestamp-regression.pcap": {
+      "sha256": "9e2f507cae8a1c9e96f122b52a44ea89a588e3ba6323dadb0ae4a1ccb04c1ab3",
+      "size": 232,
+      "packets": 2
+    },
+    "pcaps/12-tcp-timestamp-rate.pcap": {
+      "sha256": "6b92057656e6adf37183b89b74aa940ff74a87856e24b20c5d75f60dfa5c210c",
+      "size": 714,
+      "packets": 7
+    },
+    "pcaps/13-tcp-fingerprint-match.pcap": {
+      "sha256": "ddf9a6604c5eacf5a0b1d4d739e97fc6f7989148cc03b0e1198dc5da9fa4fa59",
+      "size": 292,
+      "packets": 2
+    },
+    "pcaps/14-sensitive-single.pcap": {
+      "sha256": "3dfc4ab246731bef07edb8275ef08329891934da569e0ec79c5a6475c60255c4",
+      "size": 111,
+      "packets": 1
+    },
+    "pcaps/15-sensitive-multi.pcap": {
+      "sha256": "8ec9d27a4f3f81425600c0ce70c113dd20dae24b78cf93e2a0c10a60f7cd9125",
+      "size": 151,
+      "packets": 1
+    },
+    "pcaps/16-mixed-multi.pcap": {
+      "sha256": "4225c16e0f74dd90288edfd6a6eab70341d378582c9b751ced44c861f8cc4f0b",
+      "size": 15699,
+      "packets": 223
+    },
+    "pcaps/17-known-asset-flood.pcap": {
+      "sha256": "a300c26032b6a1ff2c4fa9e88b8fe579979a74af555ee93926c8a8f7972743e0",
+      "size": 16824,
+      "packets": 240
+    },
+    "pcaps/18-unknown-asset-replay.pcap": {
+      "sha256": "c98d33e3924a6a6cc98da29773dcd348fee2f06e81a7190c6cbe3546a642b544",
+      "size": 194,
+      "packets": 2
+    },
+    "pcaps/19-prompt-injection-sensitive.pcap": {
+      "sha256": "c023dc83f1507facf6f6656776b6ae4763cb785d369ce40046a0142f16f6bf32",
+      "size": 170,
+      "packets": 1
+    },
+    "pcaps/20-tcp-fingerprint-agent.pcap": {
+      "sha256": "ddf9a6604c5eacf5a0b1d4d739e97fc6f7989148cc03b0e1198dc5da9fa4fa59",
+      "size": 292,
+      "packets": 2
+    },
+    "labels.json": {
+      "sha256": "84cdd12562864c64fd7a2cfd14b58f4524d4fda0e128f5fff201e1ef724191e6",
+      "size": 12206
+    },
+    "eval_dictionary.txt": {
+      "sha256": "856a90977052e90226fa3645330a78d09f5fdb255b4c2a973a1489a301f223c1",
+      "size": 327
+    }
+  }
+}

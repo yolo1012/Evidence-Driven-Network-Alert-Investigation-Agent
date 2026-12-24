@@ -14,9 +14,11 @@ from .config import Config, load_config
 from .jobs.queue import JobQueue
 from .jobs.worker import JobWorker
 from .services.evidence import EvidenceService
+from .services.evidence_graph import EvidenceGraphService
 from .services.incidents import IncidentService
 from .services.ingestion import IngestionService
 from .services.knowledge import KnowledgeService
+from .services.security import SecurityInspector
 from .services.trace import TraceWriter
 from .storage.database import Database
 from .storage.orm import (
@@ -32,10 +34,16 @@ from .storage.serializers import feedback_dict
 class Application:
     def __init__(self, config: Config):
         self.config = config
-        self.database = Database(config.storage.database)
+        self.database = Database(
+            config.storage.database_url or config.storage.database
+        )
         self.database.create_all()
         self.incidents = IncidentService(self.database, config.incident)
         self.evidence = EvidenceService(self.database)
+        self.security = SecurityInspector()
+        self.graph = EvidenceGraphService(
+            self.database, self.incidents, config.llm.assets
+        )
         self.jobs = JobQueue(self.database, config.queue)
         self.trace = TraceWriter(self.database)
         self.knowledge = KnowledgeService(self.database, config.llm.runbook)
@@ -51,6 +59,8 @@ class Application:
                 config,
                 self.incidents,
                 self.evidence,
+                self.graph,
+                self.security,
                 self.knowledge,
                 self.trace,
                 self.client,
@@ -60,10 +70,17 @@ class Application:
     def from_config(cls, path: str) -> "Application":
         return cls(load_config(path))
 
-    def investigate_incident(self, incident_id: str) -> dict[str, Any] | None:
+    def investigate_incident(
+        self,
+        incident_id: str,
+        *,
+        fencing_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         if self.workflow is None:
             raise RuntimeError("LLM investigation is disabled in config")
-        return self.workflow.investigate(incident_id)
+        return self.workflow.investigate(
+            incident_id, fencing_context=fencing_context
+        )
 
     def enqueue_investigation(self, incident_id: str, *, manual: bool = False) -> dict[str, Any]:
         if self.workflow is None:
@@ -87,7 +104,14 @@ class Application:
             incident_id = job["payload"].get("incident_id")
             if not incident_id:
                 raise ValueError("job payload missing incident_id")
-            result = self.investigate_incident(str(incident_id))
+            result = self.investigate_incident(
+                str(incident_id),
+                fencing_context={
+                    "job_id": job["job_id"],
+                    "worker_id": job.get("lease_owner"),
+                    "lease_version": job.get("lease_version"),
+                },
+            )
             if result is None:
                 raise ValueError(f"incident not found: {incident_id}")
             return {"investigation_id": result["investigation_id"]}
